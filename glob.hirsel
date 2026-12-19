@@ -1,0 +1,1304 @@
+//! Non-backtracking (ReDoS-proof) glob pattern compiler and matcher.
+//!
+//! Zero-authority, pure Hirsel implementation using Thompson NFA simulation.
+//! Matching runs in strictly polynomial `O(S * N)` time and `O(S)` memory
+//! (where `S` is the linear NFA state count and `N` is the scalar length of
+//! the candidate path), eliminating exponential backtracking on pathological
+//! patterns such as `*a*a*a*a*a*a*a*a*b`.
+//!
+//! Supported syntax:
+//! - `?`: matches any single Unicode scalar (excluding `/` when
+//!   `literal_separator` is enabled).
+//! - `*`: matches zero or more Unicode scalars (excluding `/` when
+//!   `literal_separator` is enabled).
+//! - `**`: recursive path-segment wildcard (`**`, `**/foo`, `foo/**`,
+//!   `a/**/b`). Non-boundary `**` (such as `foo**bar`) acts like `*`.
+//! - `[...]`: character classes with ranges (`[a-z]`), negation (`[!a-z]` or
+//!   `[^a-z]`), backslash escapes (`[\]]`, `[\\]`), and ASCII POSIX classes
+//!   (`[:alnum:]`, `[:alpha:]`, `[:blank:]`, `[:cntrl:]`, `[:digit:]`,
+//!   `[:graph:]`, `[:lower:]`, `[:print:]`, `[:punct:]`, `[:space:]`,
+//!   `[:upper:]`, `[:xdigit:]`).
+//! - `\x`: backslash escaping when `backslash_escape` is enabled.
+//! - `{a,b,c}`: brace alternation (with nesting and configurable depth and
+//!   combinatorial expansion limits against brace-bomb DoS).
+
+/// Errors returned when parsing or compiling a glob pattern.
+pub type Error: plain + key =
+    UnclosedClass
+    | InvalidRange(char, char)
+    | InvalidPosixClass
+    | UnopenedAlternates
+    | UnclosedAlternates
+    | TooManyNestedAlternates
+    | BraceExpansionLimit
+    | DanglingEscape
+
+/// Configurable matching and parsing semantics for a compiled glob.
+pub type MatchOptions: plain + key {
+    /// Fold ASCII and Unicode case when matching literals and character classes.
+    case_insensitive: bool,
+    /// Require literal `/` in the pattern to match `/` in the path
+    /// (prevents `*`, `?`, and `[...]` from matching `/`).
+    literal_separator: bool,
+    /// Require a literal `.` to match a leading `.` at the start of the path
+    /// or immediately following `/`.
+    require_literal_leading_dot: bool,
+    /// Treat `\` as an escape character outside and inside `[...]`.
+    backslash_escape: bool,
+    /// Treat an unclosed `[` as a literal `[` instead of returning `UnclosedClass`.
+    allow_unclosed_class: bool,
+    /// Keep empty branches in `{a,}` / `{,.txt}` instead of discarding them.
+    empty_alternates: bool,
+    /// Enable `{a,b,c}` brace alternation syntax.
+    brace_expansion: bool,
+    /// Maximum nesting depth for `{...}` alternation groups (0 disables nesting).
+    max_brace_depth: u64,
+    /// Maximum combinatorial expansion count across `{...}` groups (0 = unlimited).
+    max_brace_expansions: u64,
+}
+
+/// Fast-path classification of a compiled `Glob`, used by `globset` pre-filtering.
+pub type MatchStrategy: shareable + send =
+    Literal(String)
+    | BasenameLiteral(String)
+    | Extension(String)
+    | Prefix(String)
+    | Suffix(String, bool)
+    | RequiredExtension(String)
+    | General
+
+type CharRange: plain + key {
+    lo: u32,
+    hi: u32,
+}
+
+type Span: plain + key {
+    start: u64,
+    end: u64,
+}
+
+type Token: plain + key =
+    TokLiteral(u32)
+    | TokAny
+    | TokZeroOrMore
+    | TokRecursivePrefix
+    | TokRecursiveSuffix
+    | TokRecursiveZeroOrMore
+    | TokClass(u64, u64, bool)
+    | TokAlternates(u64, u64)
+
+type State: plain + key =
+    StMatch
+    | StJump(u64)
+    | StSplit(u64, u64)
+    | StLiteral(u32, u64)
+    | StAnyChar(u64)
+    | StAnyNonSlash(u64)
+    | StClass(u64, u64, bool, u64)
+
+/// A compiled, immutable, ReDoS-proof glob matcher.
+pub opaque type Glob: shareable + send {
+    source: String,
+    opts: MatchOptions,
+    states: List[State],
+    ranges: List[CharRange],
+    start: u64,
+    accept: u64,
+    match_strategy: MatchStrategy,
+}
+
+/// Default matching options: case-sensitive, wildcards may match `/`,
+/// leading dots need not be literal, backslash escaping enabled, brace
+/// alternation enabled with depth limit 100 and expansion limit 4096.
+pub fn default_options() -> MatchOptions noalloc {
+    MatchOptions(
+        case_insensitive: false,
+        literal_separator: false,
+        require_literal_leading_dot: false,
+        backslash_escape: true,
+        allow_unclosed_class: false,
+        empty_alternates: false,
+        brace_expansion: true,
+        max_brace_depth: 100,
+        max_brace_expansions: 4096,
+    )
+}
+
+/// Returns the original glob pattern string.
+pub fn pattern(g: Glob) -> View[String] in g noalloc {
+    view g.source
+}
+
+/// Returns the `MatchOptions` this glob was compiled with.
+pub fn options(g: Glob) -> MatchOptions noalloc {
+    g.opts
+}
+
+/// Returns the number of Thompson NFA states in the compiled glob.
+pub fn state_count(g: Glob) -> u64 noalloc {
+    list.len(g.states)
+}
+
+/// Returns the fast-path `MatchStrategy` extracted from this glob.
+pub fn strategy(g: Glob) -> MatchStrategy {
+    clone_strategy(g.match_strategy)
+}
+
+fn clone_strategy(s: MatchStrategy) -> MatchStrategy {
+    match s {
+        Literal(v) => Literal(string.from(v)),
+        BasenameLiteral(v) => BasenameLiteral(string.from(v)),
+        Extension(v) => Extension(string.from(v)),
+        Prefix(v) => Prefix(string.from(v)),
+        Suffix(v, comp) => Suffix(string.from(v), comp),
+        RequiredExtension(v) => RequiredExtension(string.from(v)),
+        General => General,
+    }
+}
+
+/// Escapes glob metacharacters (`?`, `*`, `[`, `]`, `{`, `}`) using bracket
+/// notation so the resulting pattern matches `s` literally.
+pub fn escape(s: String) -> String {
+    let mut out = string.with_capacity(string.byte_len(s))
+    let mut at: u64 = 0
+    while let Some((c, next)) = string.next_scalar(s, at) {
+        if c == '?' || c == '*' || c == '[' || c == ']' || c == '{' || c == '}' {
+            string.push_char(mut out, '[')
+            string.push_char(mut out, c)
+            string.push_char(mut out, ']')
+        } else {
+            string.push_char(mut out, c)
+        }
+        at = next
+    }
+    take out
+}
+
+/// Compiles `pat` with `default_options()`.
+pub fn compile(pat: String) -> Result[Glob, Error] {
+    compile_with(pat, default_options())
+}
+
+/// Compiles and matches `pat` against `path` in one call with `default_options()`.
+pub fn matches(pat: String, path: String) -> Result[bool, Error] {
+    let g = compile(pat)?
+    Ok(is_match(g, path))
+}
+
+/// Compiles and matches `pat` against `path` in one call with custom options.
+pub fn matches_with(pat: String, path: String, opts: MatchOptions) -> Result[bool, Error] {
+    let g = compile_with(pat, opts)?
+    Ok(is_match(g, path))
+}
+
+// ============================================================================
+// Parser
+// ============================================================================
+
+type ParseState {
+    src: String,
+    pos: u64,
+    prev: Option[char],
+    cur: Option[char],
+    found_unclosed_class: bool,
+    opts: MatchOptions,
+    alt_stack: List[u64],
+    branches: List[List[Token]],
+    pool_tokens: List[Token],
+    pool_spans: List[Span],
+    ranges: List[CharRange],
+}
+
+fn parser_bump(mut p: ParseState) -> Option[char] noalloc {
+    p.prev = p.cur
+    match string.next_scalar(p.src, p.pos) {
+        Some((c, next)) => {
+            p.pos = next
+            p.cur = Some(c)
+            Some(c)
+        },
+        None => {
+            p.cur = None
+            None
+        },
+    }
+}
+
+fn parser_peek(p: ParseState) -> Option[char] noalloc {
+    match string.next_scalar(p.src, p.pos) {
+        Some((c, _)) => Some(c),
+        None => None,
+    }
+}
+
+fn push_tok(mut p: ParseState, tok: Token) {
+    let idx = list.len(p.branches) - 1
+    list.push(mut p.branches[idx], tok)
+}
+
+fn pop_tok(mut p: ParseState) -> Token noalloc {
+    let idx = list.len(p.branches) - 1
+    option.unwrap(list.pop(mut p.branches[idx]))
+}
+
+fn last_tok(p: ParseState) -> Option[Token] noalloc {
+    let idx = list.len(p.branches) - 1
+    let n = list.len(p.branches[idx])
+    if n == 0 {
+        None
+    } else {
+        Some(p.branches[idx][n - 1])
+    }
+}
+
+fn cur_branch_empty(p: ParseState) -> bool noalloc {
+    let idx = list.len(p.branches) - 1
+    list.len(p.branches[idx]) == 0
+}
+
+fn push_star_token(mut p: ParseState) {
+    match last_tok(p) {
+        Some(TokZeroOrMore) => (),
+        _ => push_tok(mut p, TokZeroOrMore),
+    }
+}
+
+fn parse_star(mut p: ParseState) {
+    let prev = p.prev
+    if parser_peek(p) != Some('*') {
+        push_star_token(mut p)
+        return
+    }
+    let _ = parser_bump(mut p)
+    let in_alt = list.len(p.alt_stack) > 0
+    if cur_branch_empty(p) {
+        match parser_peek(p) {
+            None => {
+                push_tok(mut p, TokRecursivePrefix)
+                return
+            },
+            Some('/') => {
+                let _ = parser_bump(mut p)
+                push_tok(mut p, TokRecursivePrefix)
+                return
+            },
+            Some(',') if in_alt => {
+                push_tok(mut p, TokRecursivePrefix)
+                return
+            },
+            Some('}') if in_alt => {
+                push_tok(mut p, TokRecursivePrefix)
+                return
+            },
+            _ => {
+                push_star_token(mut p)
+                return
+            },
+        }
+    }
+    let prev_is_slash = prev == Some('/')
+    if !prev_is_slash {
+        push_star_token(mut p)
+        return
+    }
+    let is_suffix = match parser_peek(p) {
+        None => true,
+        Some(',') if in_alt => true,
+        Some('}') if in_alt => true,
+        Some('/') => {
+            let _ = parser_bump(mut p)
+            false
+        },
+        _ => {
+            push_star_token(mut p)
+            return
+        },
+    }
+    let popped = pop_tok(mut p)
+    match popped {
+        TokRecursivePrefix => {
+            push_tok(mut p, TokRecursivePrefix)
+        },
+        TokRecursiveSuffix => {
+            push_tok(mut p, TokRecursiveSuffix)
+        },
+        _ => {
+            if is_suffix {
+                push_tok(mut p, TokRecursiveSuffix)
+            } else {
+                push_tok(mut p, TokRecursiveZeroOrMore)
+            }
+        },
+    }
+}
+
+fn push_posix_ranges(mut ranges: List[CharRange], name: String) -> bool {
+    if name == "alnum" {
+        list.push(mut ranges, CharRange(lo: 48, hi: 57))
+        list.push(mut ranges, CharRange(lo: 65, hi: 90))
+        list.push(mut ranges, CharRange(lo: 97, hi: 122))
+        true
+    } else if name == "alpha" {
+        list.push(mut ranges, CharRange(lo: 65, hi: 90))
+        list.push(mut ranges, CharRange(lo: 97, hi: 122))
+        true
+    } else if name == "blank" {
+        list.push(mut ranges, CharRange(lo: 9, hi: 9))
+        list.push(mut ranges, CharRange(lo: 32, hi: 32))
+        true
+    } else if name == "cntrl" {
+        list.push(mut ranges, CharRange(lo: 0, hi: 31))
+        list.push(mut ranges, CharRange(lo: 127, hi: 127))
+        true
+    } else if name == "digit" {
+        list.push(mut ranges, CharRange(lo: 48, hi: 57))
+        true
+    } else if name == "graph" {
+        list.push(mut ranges, CharRange(lo: 33, hi: 126))
+        true
+    } else if name == "lower" {
+        list.push(mut ranges, CharRange(lo: 97, hi: 122))
+        true
+    } else if name == "print" {
+        list.push(mut ranges, CharRange(lo: 32, hi: 126))
+        true
+    } else if name == "punct" {
+        list.push(mut ranges, CharRange(lo: 33, hi: 47))
+        list.push(mut ranges, CharRange(lo: 58, hi: 64))
+        list.push(mut ranges, CharRange(lo: 91, hi: 96))
+        list.push(mut ranges, CharRange(lo: 123, hi: 126))
+        true
+    } else if name == "space" {
+        list.push(mut ranges, CharRange(lo: 9, hi: 13))
+        list.push(mut ranges, CharRange(lo: 32, hi: 32))
+        true
+    } else if name == "upper" {
+        list.push(mut ranges, CharRange(lo: 65, hi: 90))
+        true
+    } else if name == "xdigit" {
+        list.push(mut ranges, CharRange(lo: 48, hi: 57))
+        list.push(mut ranges, CharRange(lo: 65, hi: 70))
+        list.push(mut ranges, CharRange(lo: 97, hi: 102))
+        true
+    } else {
+        false
+    }
+}
+
+type PosixResult: plain + key = PosixOk | PosixNotPosix | PosixInvalidName
+
+fn try_parse_posix_class(mut p: ParseState) -> PosixResult {
+    let saved_pos = p.pos
+    let saved_prev = p.prev
+    let saved_cur = p.cur
+
+    // Consume ':'
+    if parser_bump(mut p) != Some(':') {
+        p.pos = saved_pos
+        p.prev = saved_prev
+        p.cur = saved_cur
+        return PosixNotPosix
+    }
+
+    let mut name = string.new()
+    loop {
+        match parser_bump(mut p) {
+            Some(':') if parser_peek(p) == Some(']') => {
+                let _ = parser_bump(mut p)
+                if push_posix_ranges(mut p.ranges, name) {
+                    return PosixOk
+                }
+                return PosixInvalidName
+            },
+            Some(c) if c >= 'a' && c <= 'z' && string.byte_len(name) < 16 => {
+                string.push_char(mut name, c)
+            },
+            _ => {
+                p.pos = saved_pos
+                p.prev = saved_prev
+                p.cur = saved_cur
+                return PosixNotPosix
+            },
+        }
+    }
+}
+
+fn finish_range(mut ranges: List[CharRange], end_c: char) -> Result[(), Error] noalloc {
+    let idx = list.len(ranges) - 1
+    let lo = ranges[idx].lo
+    let hi = char.to_u32(end_c)
+    if hi < lo {
+        return Error(InvalidRange(option.unwrap(char.from_u32(lo)), end_c))
+    }
+    ranges[idx] = CharRange(lo: lo, hi: hi)
+    Ok(())
+}
+
+fn parse_class(mut p: ParseState) -> Result[(), Error] {
+    let saved_pos = p.pos
+    let saved_prev = p.prev
+    let saved_cur = p.cur
+    let saved_ranges_len = list.len(p.ranges)
+
+    let negated = match parser_peek(p) {
+        Some('!') => {
+            let _ = parser_bump(mut p)
+            true
+        },
+        Some('^') => {
+            let _ = parser_bump(mut p)
+            true
+        },
+        _ => false,
+    }
+
+    let mut first = true
+    let mut in_range = false
+    let mut can_start_range = false
+
+    loop {
+        let Some(c) = parser_bump(mut p) else {
+            list.truncate(mut p.ranges, saved_ranges_len)
+            if p.opts.allow_unclosed_class {
+                p.pos = saved_pos
+                p.prev = saved_prev
+                p.cur = saved_cur
+                p.found_unclosed_class = true
+                push_tok(mut p, TokLiteral(char.to_u32('[')))
+                return Ok(())
+            }
+            return Error(UnclosedClass)
+        }
+        if c == ']' {
+            if first {
+                list.push(mut p.ranges, CharRange(lo: 93, hi: 93))
+                can_start_range = true
+            } else {
+                break
+            }
+        } else if c == '-' {
+            if first {
+                list.push(mut p.ranges, CharRange(lo: 45, hi: 45))
+                can_start_range = true
+            } else if in_range {
+                finish_range(mut p.ranges, '-')?
+                in_range = false
+                can_start_range = false
+            } else if can_start_range {
+                in_range = true
+            } else {
+                list.push(mut p.ranges, CharRange(lo: 45, hi: 45))
+                can_start_range = true
+            }
+        } else if c == '\\' && p.opts.backslash_escape {
+            let Some(esc) = parser_bump(mut p) else {
+                list.truncate(mut p.ranges, saved_ranges_len)
+                if p.opts.allow_unclosed_class {
+                    p.pos = saved_pos
+                    p.prev = saved_prev
+                    p.cur = saved_cur
+                    p.found_unclosed_class = true
+                    push_tok(mut p, TokLiteral(char.to_u32('[')))
+                    return Ok(())
+                }
+                return Error(UnclosedClass)
+            }
+            if in_range {
+                finish_range(mut p.ranges, esc)?
+                in_range = false
+                can_start_range = false
+            } else {
+                let v = char.to_u32(esc)
+                list.push(mut p.ranges, CharRange(lo: v, hi: v))
+                can_start_range = true
+            }
+        } else if c == '[' && !in_range && parser_peek(p) == Some(':') {
+            match try_parse_posix_class(mut p) {
+                PosixOk => {
+                    in_range = false
+                    can_start_range = false
+                },
+                PosixNotPosix => {
+                    list.push(mut p.ranges, CharRange(lo: 91, hi: 91))
+                    can_start_range = true
+                },
+                PosixInvalidName => {
+                    if p.opts.allow_unclosed_class {
+                        list.push(mut p.ranges, CharRange(lo: 91, hi: 91))
+                        can_start_range = true
+                    } else {
+                        return Error(InvalidPosixClass)
+                    }
+                },
+            }
+        } else {
+            if in_range {
+                finish_range(mut p.ranges, c)?
+                in_range = false
+                can_start_range = false
+            } else {
+                let v = char.to_u32(c)
+                list.push(mut p.ranges, CharRange(lo: v, hi: v))
+                can_start_range = true
+            }
+        }
+        first = false
+    }
+
+    if in_range {
+        list.push(mut p.ranges, CharRange(lo: 45, hi: 45))
+    }
+    let end_idx = list.len(p.ranges)
+    push_tok(mut p, TokClass(saved_ranges_len, end_idx, negated))
+    Ok(())
+}
+
+fn push_alternate(mut p: ParseState) -> Result[(), Error] {
+    if list.len(p.alt_stack) >= p.opts.max_brace_depth {
+        return Error(TooManyNestedAlternates)
+    }
+    list.push(mut p.alt_stack, list.len(p.branches))
+    list.push(mut p.branches, list.new())
+    Ok(())
+}
+
+fn pop_alternate(mut p: ParseState) -> Result[(), Error] {
+    let Some(start_branch) = list.pop(mut p.alt_stack) else {
+        return Error(UnopenedAlternates)
+    }
+    let total_branches = list.len(p.branches)
+    let span_start = list.len(p.pool_spans)
+    for b in start_branch .. total_branches {
+        let tok_start = list.len(p.pool_tokens)
+        let blen = list.len(p.branches[b])
+        for i in 0u64 .. blen {
+            list.push(mut p.pool_tokens, p.branches[b][i])
+        }
+        let tok_end = list.len(p.pool_tokens)
+        list.push(mut p.pool_spans, Span(start: tok_start, end: tok_end))
+    }
+    let span_end = list.len(p.pool_spans)
+    list.truncate(mut p.branches, start_branch)
+    push_tok(mut p, TokAlternates(span_start, span_end))
+    Ok(())
+}
+
+fn parse_all(mut p: ParseState) -> Result[(), Error] {
+    while let Some(c) = parser_bump(mut p) {
+        if c == '?' {
+            push_tok(mut p, TokAny)
+        } else if c == '*' {
+            parse_star(mut p)
+        } else if c == '[' && !p.found_unclosed_class {
+            parse_class(mut p)?
+        } else if c == '{' && p.opts.brace_expansion {
+            push_alternate(mut p)?
+        } else if c == '}' && p.opts.brace_expansion {
+            pop_alternate(mut p)?
+        } else if c == ',' && p.opts.brace_expansion && list.len(p.alt_stack) > 0 {
+            list.push(mut p.branches, list.new())
+        } else if c == '\\' {
+            if p.opts.backslash_escape {
+                let Some(esc) = parser_bump(mut p) else {
+                    return Error(DanglingEscape)
+                }
+                push_tok(mut p, TokLiteral(char.to_u32(esc)))
+            } else {
+                push_tok(mut p, TokLiteral(92))
+            }
+        } else {
+            push_tok(mut p, TokLiteral(char.to_u32(c)))
+        }
+    }
+    if list.len(p.branches) > 1 {
+        return Error(UnclosedAlternates)
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Brace-bomb combinatorial expansion guard
+// ============================================================================
+
+fn check_expansions(
+    tokens: List[Token],
+    lo: u64,
+    hi: u64,
+    pool_tokens: List[Token],
+    pool_spans: List[Span],
+    opts: MatchOptions,
+) -> Result[u64, Error] {
+    let limit = opts.max_brace_expansions
+    if limit == 0 {
+        return Ok(1)
+    }
+    let mut prod: u64 = 1
+    for i in lo .. hi {
+        if let TokAlternates(s_lo, s_hi) = tokens[i] {
+            let mut sum: u64 = 0
+            let mut active: u64 = 0
+            for b in s_lo .. s_hi {
+                let sp = pool_spans[b]
+                if sp.start == sp.end && !opts.empty_alternates {
+                    continue
+                }
+                active += 1
+                let sub = check_expansions(
+                    pool_tokens,
+                    sp.start,
+                    sp.end,
+                    pool_tokens,
+                    pool_spans,
+                    opts,
+                )?
+                if sub > limit || sum > limit - sub {
+                    return Error(BraceExpansionLimit)
+                }
+                sum += sub
+            }
+            let factor = if active == 0 {
+                1u64
+            } else {
+                sum
+            }
+            if factor > 1 {
+                if prod > limit / factor {
+                    return Error(BraceExpansionLimit)
+                }
+                prod *= factor
+            }
+        }
+    }
+    Ok(prod)
+}
+
+// ============================================================================
+// Fast-path strategy extraction (for globset pre-filtering)
+// ============================================================================
+
+fn extract_literal(tokens: List[Token]) -> Option[String] {
+    let mut s = string.new()
+    for i in 0u64 .. list.len(tokens) {
+        match tokens[i] {
+            TokLiteral(v) => string.push_char(mut s, option.unwrap(char.from_u32(v))),
+            _ => return None,
+        }
+    }
+    Some(take s)
+}
+
+fn extract_basename_literal(tokens: List[Token]) -> Option[String] {
+    let n = list.len(tokens)
+    if n < 2 {
+        return None
+    }
+    match tokens[0] {
+        TokRecursivePrefix => (),
+        _ => return None,
+    }
+    let mut s = string.new()
+    for i in 1u64 .. n {
+        match tokens[i] {
+            TokLiteral(v) if v != 47 => string.push_char(mut s, option.unwrap(char.from_u32(v))),
+            _ => return None,
+        }
+    }
+    if string.byte_len(s) == 0 {
+        None
+    } else {
+        Some(take s)
+    }
+}
+
+fn extract_ext(tokens: List[Token], opts: MatchOptions) -> Option[String] {
+    let n = list.len(tokens)
+    if n < 3 {
+        return None
+    }
+    let start: u64 = match tokens[0] {
+        TokRecursivePrefix => 1,
+        _ => 0,
+    }
+    if start + 2 >= n {
+        return None
+    }
+    match tokens[start] {
+        TokZeroOrMore => {
+            if start == 0 && opts.literal_separator {
+                return None
+            }
+        },
+        _ => return None,
+    }
+    match tokens[start + 1] {
+        TokLiteral(46) => (),
+        _ => return None,
+    }
+    let mut ext = string.from(".")
+    for i in start + 2 .. n {
+        match tokens[i] {
+            TokLiteral(v) if v != 46 && v != 47 => {
+                string.push_char(mut ext, option.unwrap(char.from_u32(v)))
+            },
+            _ => return None,
+        }
+    }
+    if string.byte_len(ext) <= 1 {
+        None
+    } else {
+        Some(take ext)
+    }
+}
+
+fn extract_prefix(tokens: List[Token], opts: MatchOptions) -> Option[String] {
+    let n = list.len(tokens)
+    if n == 0 {
+        return None
+    }
+    let (end_idx, need_slash) = match tokens[n - 1] {
+        TokZeroOrMore => {
+            if opts.literal_separator {
+                return None
+            }
+            (n - 1, false)
+        },
+        TokRecursiveSuffix => (n - 1, true),
+        _ => return None,
+    }
+    let mut lit = string.new()
+    for i in 0u64 .. end_idx {
+        match tokens[i] {
+            TokLiteral(v) => string.push_char(mut lit, option.unwrap(char.from_u32(v))),
+            _ => return None,
+        }
+    }
+    if need_slash {
+        string.push_char(mut lit, '/')
+    }
+    if string.byte_len(lit) == 0 {
+        None
+    } else {
+        Some(take lit)
+    }
+}
+
+fn extract_suffix(tokens: List[Token], opts: MatchOptions) -> Option[(String, bool)] {
+    let n = list.len(tokens)
+    if n < 2 {
+        return None
+    }
+    let mut lit = string.new()
+    let mut start: u64 = 0
+    let mut component = false
+    match tokens[0] {
+        TokRecursivePrefix => {
+            start = 1
+            if let TokLiteral(_) = tokens[1] {
+                string.push_char(mut lit, '/')
+                component = true
+            }
+        },
+        _ => (),
+    }
+    if start < n {
+        if let TokZeroOrMore = tokens[start] {
+            if opts.literal_separator {
+                return None
+            }
+            start += 1
+        }
+    }
+    if start >= n {
+        return None
+    }
+    for i in start .. n {
+        match tokens[i] {
+            TokLiteral(v) => string.push_char(mut lit, option.unwrap(char.from_u32(v))),
+            _ => return None,
+        }
+    }
+    if string.byte_len(lit) == 0 || lit == "/" {
+        None
+    } else {
+        Some((take lit, component))
+    }
+}
+
+fn extract_required_ext(tokens: List[Token]) -> Option[String] {
+    let n = list.len(tokens)
+    if n < 2 {
+        return None
+    }
+    let mut rev: List[u32] = list.new()
+    let mut i = n
+    let mut found_dot = false
+    while i > 0 {
+        i -= 1
+        match tokens[i] {
+            TokLiteral(47) => return None,
+            TokLiteral(v) => {
+                list.push(mut rev, v)
+                if v == 46 {
+                    found_dot = true
+                    break
+                }
+            },
+            _ => return None,
+        }
+    }
+    if !found_dot || list.len(rev) <= 1 {
+        return None
+    }
+    let mut ext = string.new()
+    let mut j = list.len(rev)
+    while j > 0 {
+        j -= 1
+        string.push_char(mut ext, option.unwrap(char.from_u32(rev[j])))
+    }
+    Some(take ext)
+}
+
+fn compute_strategy(tokens: List[Token], opts: MatchOptions) -> MatchStrategy {
+    if opts.case_insensitive || opts.require_literal_leading_dot {
+        return General
+    }
+    if let Some(lit) = extract_basename_literal(tokens) {
+        return BasenameLiteral(take lit)
+    }
+    if let Some(lit) = extract_literal(tokens) {
+        return Literal(take lit)
+    }
+    if let Some(ext) = extract_ext(tokens, opts) {
+        return Extension(take ext)
+    }
+    if let Some(pre) = extract_prefix(tokens, opts) {
+        return Prefix(take pre)
+    }
+    if let Some((suf, comp)) = extract_suffix(tokens, opts) {
+        return Suffix(take suf, comp)
+    }
+    if let Some(rext) = extract_required_ext(tokens) {
+        return RequiredExtension(take rext)
+    }
+    General
+}
+
+// ============================================================================
+// Thompson NFA compiler
+// ============================================================================
+
+fn emit(mut states: List[State], st: State) -> u64 {
+    let id = list.len(states)
+    list.push(mut states, st)
+    id
+}
+
+fn compile_seq(
+    mut states: List[State],
+    tokens: List[Token],
+    lo: u64,
+    hi: u64,
+    pool_tokens: List[Token],
+    pool_spans: List[Span],
+    opts: MatchOptions,
+    exit: u64,
+    accept: u64,
+) -> u64 {
+    // Standalone `**` or `**/` at end of pattern matches anything.
+    if hi - lo == 1 && exit == accept {
+        if let TokRecursivePrefix = tokens[lo] {
+            let loop_st = emit(mut states, StMatch)
+            let step = emit(mut states, StAnyChar(loop_st))
+            states[loop_st] = StSplit(step, exit)
+            return loop_st
+        }
+    }
+
+    let mut next = exit
+    let mut i = hi
+    while i > lo {
+        i -= 1
+        next = match tokens[i] {
+            TokLiteral(v) => emit(mut states, StLiteral(v, next)),
+            TokAny => {
+                if opts.literal_separator {
+                    emit(mut states, StAnyNonSlash(next))
+                } else {
+                    emit(mut states, StAnyChar(next))
+                }
+            },
+            TokZeroOrMore => {
+                let loop_st = emit(mut states, StMatch)
+                let step = if opts.literal_separator {
+                    emit(mut states, StAnyNonSlash(loop_st))
+                } else {
+                    emit(mut states, StAnyChar(loop_st))
+                }
+                states[loop_st] = StSplit(step, next)
+                loop_st
+            },
+            TokRecursivePrefix => {
+                // Matches "" | "/" | ".*/"  ===  (?: .* / )?
+                let slash = emit(mut states, StLiteral(47, next))
+                let loop_st = emit(mut states, StMatch)
+                let step = emit(mut states, StAnyChar(loop_st))
+                states[loop_st] = StSplit(step, slash)
+                emit(mut states, StSplit(loop_st, next))
+            },
+            TokRecursiveSuffix => {
+                // Matches "/.*"
+                let loop_st = emit(mut states, StMatch)
+                let step = emit(mut states, StAnyChar(loop_st))
+                states[loop_st] = StSplit(step, next)
+                emit(mut states, StLiteral(47, loop_st))
+            },
+            TokRecursiveZeroOrMore => {
+                // Matches "/" | "/.*/"
+                let slash2 = emit(mut states, StLiteral(47, next))
+                let loop_st = emit(mut states, StMatch)
+                let step = emit(mut states, StAnyChar(loop_st))
+                states[loop_st] = StSplit(step, slash2)
+                let branch = emit(mut states, StSplit(next, loop_st))
+                emit(mut states, StLiteral(47, branch))
+            },
+            TokClass(r_lo, r_hi, negated) => emit(mut states, StClass(r_lo, r_hi, negated, next)),
+            TokAlternates(s_lo, s_hi) => {
+                let mut entries: List[u64] = list.new()
+                for b in s_lo .. s_hi {
+                    let sp = pool_spans[b]
+                    if sp.start == sp.end && !opts.empty_alternates {
+                        continue
+                    }
+                    let e = compile_seq(
+                        mut states,
+                        pool_tokens,
+                        sp.start,
+                        sp.end,
+                        pool_tokens,
+                        pool_spans,
+                        opts,
+                        next,
+                        accept,
+                    )
+                    list.push(mut entries, e)
+                }
+                let m = list.len(entries)
+                if m == 0 {
+                    next
+                } else if m == 1 {
+                    entries[0]
+                } else {
+                    let mut acc = entries[m - 1]
+                    let mut k = m - 1
+                    while k > 0 {
+                        k -= 1
+                        acc = emit(mut states, StSplit(entries[k], acc))
+                    }
+                    acc
+                }
+            },
+        }
+    }
+    next
+}
+
+/// Compiles `pat` into a non-backtracking Thompson NFA matcher using `opts`.
+pub fn compile_with(pat: String, opts: MatchOptions) -> Result[Glob, Error] {
+    let mut branches: List[List[Token]] = list.new()
+    list.push(mut branches, list.new())
+    let mut p = ParseState(
+        src: string.from(pat),
+        pos: 0,
+        prev: None,
+        cur: None,
+        found_unclosed_class: false,
+        opts: opts,
+        alt_stack: list.new(),
+        branches: take branches,
+        pool_tokens: list.new(),
+        pool_spans: list.new(),
+        ranges: list.new(),
+    )
+    parse_all(mut p)?
+    let top = option.unwrap(list.pop(mut p.branches))
+    let _ = check_expansions(top, 0, list.len(top), p.pool_tokens, p.pool_spans, opts)?
+    let strat = compute_strategy(top, opts)
+
+    let mut states: List[State] = list.new()
+    let accept = emit(mut states, StMatch)
+    let start = compile_seq(
+        mut states,
+        top,
+        0,
+        list.len(top),
+        p.pool_tokens,
+        p.pool_spans,
+        opts,
+        accept,
+        accept,
+    )
+    let ParseState(ranges: ranges, ..) = take p
+    Ok(Glob(
+        source: string.from(pat),
+        opts: opts,
+        states: take states,
+        ranges: take ranges,
+        start: start,
+        accept: accept,
+        match_strategy: take strat,
+    ))
+}
+
+// ============================================================================
+// Thompson NFA execution (strictly O(S * N), zero backtracking)
+// ============================================================================
+
+fn fold_ascii_lower(v: u32) -> u32 noalloc {
+    if v >= 65 && v <= 90 {
+        v + 32
+    } else {
+        v
+    }
+}
+
+fn flip_ascii_case(v: u32) -> u32 noalloc {
+    if v >= 65 && v <= 90 {
+        v + 32
+    } else if v >= 97 && v <= 122 {
+        v - 32
+    } else {
+        v
+    }
+}
+
+fn unicode_single_lower(c: char) -> Option[u32] {
+    let mut buf = string.new()
+    string.push_char_lower(mut buf, c)
+    match string.next_scalar(buf, 0) {
+        Some((low, after)) if after == string.byte_len(buf) => Some(char.to_u32(low)),
+        _ => None,
+    }
+}
+
+fn unicode_single_upper(c: char) -> Option[u32] {
+    let mut buf = string.new()
+    string.push_char_upper(mut buf, c)
+    match string.next_scalar(buf, 0) {
+        Some((up, after)) if after == string.byte_len(buf) => Some(char.to_u32(up)),
+        _ => None,
+    }
+}
+
+fn eq_scalar(a: u32, b: u32, case_insensitive: bool) -> bool {
+    if a == b {
+        return true
+    }
+    if !case_insensitive {
+        return false
+    }
+    if a < 128 && b < 128 {
+        return fold_ascii_lower(a) == fold_ascii_lower(b)
+    }
+    let ca = option.unwrap(char.from_u32(a))
+    let cb = option.unwrap(char.from_u32(b))
+    let mut sa = string.new()
+    let mut sb = string.new()
+    string.push_char(mut sa, ca)
+    string.push_char(mut sb, cb)
+    string.eq_ignore_case(sa, sb)
+}
+
+fn ranges_contain_raw(ranges: List[CharRange], lo: u64, hi: u64, v: u32) -> bool noalloc {
+    for i in lo .. hi {
+        if ranges[i].lo <= v && v <= ranges[i].hi {
+            return true
+        }
+    }
+    false
+}
+
+fn class_contains(
+    ranges: List[CharRange],
+    lo: u64,
+    hi: u64,
+    v: u32,
+    case_insensitive: bool,
+) -> bool {
+    if ranges_contain_raw(ranges, lo, hi, v) {
+        return true
+    }
+    if !case_insensitive {
+        return false
+    }
+    if v < 128 {
+        let flipped = flip_ascii_case(v)
+        return flipped != v && ranges_contain_raw(ranges, lo, hi, flipped)
+    }
+    let c = option.unwrap(char.from_u32(v))
+    if let Some(low) = unicode_single_lower(c) {
+        if low != v && ranges_contain_raw(ranges, lo, hi, low) {
+            return true
+        }
+    }
+    if let Some(up) = unicode_single_upper(c) {
+        if up != v && ranges_contain_raw(ranges, lo, hi, up) {
+            return true
+        }
+    }
+    false
+}
+
+fn add_epsilon_closure(
+    states: List[State],
+    mut out: List[u64],
+    mut seen_gen: List[u64],
+    mut stack: List[u64],
+    gen: u64,
+    start_id: u64,
+) {
+    if seen_gen[start_id] == gen {
+        return
+    }
+    seen_gen[start_id] = gen
+    list.push(mut stack, start_id)
+    while list.len(stack) > 0 {
+        let s = option.unwrap(list.pop(mut stack))
+        match states[s] {
+            StJump(target) => {
+                if seen_gen[target] != gen {
+                    seen_gen[target] = gen
+                    list.push(mut stack, target)
+                }
+            },
+            StSplit(a, b) => {
+                if seen_gen[b] != gen {
+                    seen_gen[b] = gen
+                    list.push(mut stack, b)
+                }
+                if seen_gen[a] != gen {
+                    seen_gen[a] = gen
+                    list.push(mut stack, a)
+                }
+            },
+            _ => {
+                list.push(mut out, s)
+            },
+        }
+    }
+}
+
+fn step_nfa(
+    g: Glob,
+    active: List[u64],
+    mut next_out: List[u64],
+    mut seen_gen: List[u64],
+    mut stack: List[u64],
+    gen: u64,
+    v: u32,
+    wildcard_blocked: bool,
+) {
+    let lit_sep = g.opts.literal_separator
+    let case_i = g.opts.case_insensitive
+    let n = list.len(active)
+    for i in 0u64 .. n {
+        let s = active[i]
+        match g.states[s] {
+            StLiteral(expected, target) => {
+                if eq_scalar(v, expected, case_i) {
+                    add_epsilon_closure(
+                        g.states,
+                        mut next_out,
+                        mut seen_gen,
+                        mut stack,
+                        gen,
+                        target,
+                    )
+                }
+            },
+            StAnyChar(target) => {
+                if !wildcard_blocked {
+                    add_epsilon_closure(
+                        g.states,
+                        mut next_out,
+                        mut seen_gen,
+                        mut stack,
+                        gen,
+                        target,
+                    )
+                }
+            },
+            StAnyNonSlash(target) => {
+                if !wildcard_blocked && v != 47 {
+                    add_epsilon_closure(
+                        g.states,
+                        mut next_out,
+                        mut seen_gen,
+                        mut stack,
+                        gen,
+                        target,
+                    )
+                }
+            },
+            StClass(r_lo, r_hi, negated, target) => {
+                if !wildcard_blocked && !(lit_sep && v == 47) {
+                    let hit = class_contains(g.ranges, r_lo, r_hi, v, case_i)
+                    if hit != negated {
+                        add_epsilon_closure(
+                            g.states,
+                            mut next_out,
+                            mut seen_gen,
+                            mut stack,
+                            gen,
+                            target,
+                        )
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Tests whether `path` matches the compiled glob `g`.
+///
+/// Guaranteed non-backtracking `O(S * N)` time where `S = state_count(g)` and
+/// `N` is the scalar length of `path`.
+pub fn is_match(g: Glob, path: String) -> bool {
+    let num_states = list.len(g.states)
+    let mut seen_gen = list.filled(num_states, 0u64)
+    let mut buf_a: List[u64] = list.with_capacity(num_states)
+    let mut buf_b: List[u64] = list.with_capacity(num_states)
+    let mut stack: List[u64] = list.with_capacity(num_states)
+
+    let mut gen: u64 = 1
+    add_epsilon_closure(g.states, mut buf_a, mut seen_gen, mut stack, gen, g.start)
+
+    let mut use_a = true
+    let mut at_component_start = true
+    let mut at: u64 = 0
+
+    while let Some((c, next_pos)) = string.next_scalar(path, at) {
+        let v = char.to_u32(c)
+        let wildcard_blocked = g.opts.require_literal_leading_dot && at_component_start && v == 46
+        gen += 1
+        if use_a {
+            list.clear(mut buf_b)
+            step_nfa(g, buf_a, mut buf_b, mut seen_gen, mut stack, gen, v, wildcard_blocked)
+            if list.len(buf_b) == 0 {
+                return false
+            }
+            use_a = false
+        } else {
+            list.clear(mut buf_a)
+            step_nfa(g, buf_b, mut buf_a, mut seen_gen, mut stack, gen, v, wildcard_blocked)
+            if list.len(buf_a) == 0 {
+                return false
+            }
+            use_a = true
+        }
+        at_component_start = v == 47
+        at = next_pos
+    }
+
+    seen_gen[g.accept] == gen
+}

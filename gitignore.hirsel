@@ -1,0 +1,482 @@
+//! Pure `.gitignore` / `.hirselignore` parser and matcher.
+//!
+//! Zero-authority implementation of `gitignore(5)` rule semantics:
+//! - Leading UTF-8 BOM (`U+FEFF`) stripped on line 1; both `\n` and `\r\n` handled.
+//! - Blank lines and `#` comments ignored; `\#` and `\!` match literal `#` / `!`.
+//! - Trailing unescaped spaces trimmed; `\ ` preserves a trailing space.
+//! - `!` negates (whitelists) a rule; bare `!` is a no-op.
+//! - Trailing `/` restricts a rule to directories (`is_dir == true`).
+//! - Leading or internal `/` anchors a rule to the ignore root; otherwise it
+//!   matches at any directory depth.
+//! - Last-match-wins precedence via `IgnoreMatch` (`None | Ignore(rule_idx) | Whitelist(rule_idx)`).
+
+/// Result of evaluating a path against a compiled `Gitignore` rule set.
+pub type IgnoreMatch: plain + key = None | Ignore(u64) | Whitelist(u64)
+
+/// Errors produced when parsing a `.gitignore` / `.hirselignore` rule line.
+pub type Error: plain + key {
+    line: u64,
+    kind: glob.Error,
+}
+
+/// Options controlling `.gitignore` / `.hirselignore` parsing and matching.
+pub type IgnoreOptions: shareable + send {
+    /// Root prefix stripped from candidate paths before matching (empty for relative paths).
+    root: String,
+    /// Match patterns case-insensitively.
+    case_insensitive: bool,
+    /// Treat unclosed `[` as literal `[` (default `true`, matching Git).
+    allow_unclosed_class: bool,
+}
+
+/// Metadata for a single parsed ignore rule.
+pub type Rule: shareable + send {
+    /// 1-based line number from the parsed input.
+    line: u64,
+    /// Original rule line (after trailing unescaped space trimming).
+    original: String,
+    /// Normalized glob pattern compiled for matching.
+    compiled: String,
+    /// Whether this rule is a `!` negation (whitelist) rule.
+    is_whitelist: bool,
+    /// Whether this rule only matches directories (had a trailing `/`).
+    is_only_dir: bool,
+}
+
+/// Builder for assembling a `Gitignore` matcher line by line.
+pub opaque type Builder: shareable + send {
+    opts: IgnoreOptions,
+    set_builder: globset.Builder,
+    rules: List[Rule],
+    next_line: u64,
+    num_ignores: u64,
+    num_whitelists: u64,
+}
+
+/// Compiled, immutable `.gitignore` / `.hirselignore` matcher.
+pub opaque type Gitignore: shareable + send {
+    root: String,
+    set: globset.GlobSet,
+    rules: List[Rule],
+    num_ignores: u64,
+    num_whitelists: u64,
+}
+
+/// Default options: empty root, case-sensitive, `allow_unclosed_class: true`.
+pub fn default_options() -> IgnoreOptions {
+    IgnoreOptions(root: string.new(), case_insensitive: false, allow_unclosed_class: true)
+}
+
+/// Whether `m` is `Ignore(_)`.
+pub fn is_match_ignored(m: IgnoreMatch) -> bool noalloc {
+    match m {
+        Ignore(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether `m` is `Whitelist(_)`.
+pub fn is_match_whitelisted(m: IgnoreMatch) -> bool noalloc {
+    match m {
+        Whitelist(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether `m` is `None`.
+pub fn is_match_none(m: IgnoreMatch) -> bool noalloc {
+    match m {
+        None => true,
+        _ => false,
+    }
+}
+
+/// Returns the matching 0-based rule index, or `Option.None` if unmatched.
+pub fn match_rule_index(m: IgnoreMatch) -> Option[u64] noalloc {
+    match m {
+        Ignore(idx) => Some(idx),
+        Whitelist(idx) => Some(idx),
+        None => None,
+    }
+}
+
+fn strip_leading_dot_slashes(s: String) -> View[String] in s noalloc {
+    let mut start: u64 = 0
+    let bs = string.as_bytes(s)
+    let n = list.len(bs)
+    while start + 1 < n && bs[start] == b'.' && bs[start + 1] == b'/' {
+        start += 2
+    }
+    string.slice(s, start, n)
+}
+
+fn normalize_root(root: String) -> String {
+    let stripped = strip_leading_dot_slashes(root)
+    let bs = string.as_bytes(stripped)
+    let mut end = list.len(bs)
+    while end > 1 && bs[end - 1] == b'/' {
+        end -= 1
+    }
+    string.from(string.slice(stripped, 0, end))
+}
+
+/// Returns an empty `Gitignore` matcher that ignores nothing.
+pub fn empty() -> Gitignore {
+    Gitignore(
+        root: string.new(),
+        set: globset.empty(),
+        rules: list.new(),
+        num_ignores: 0,
+        num_whitelists: 0,
+    )
+}
+
+/// Creates a new `Builder` with `default_options()`.
+pub fn builder() -> Builder {
+    builder_with(default_options())
+}
+
+/// Creates a new `Builder` with custom `IgnoreOptions`.
+pub fn builder_with(opts: IgnoreOptions) -> Builder {
+    let clean_opts = IgnoreOptions(
+        root: normalize_root(opts.root),
+        case_insensitive: opts.case_insensitive,
+        allow_unclosed_class: opts.allow_unclosed_class,
+    )
+    Builder(
+        opts: take clean_opts,
+        set_builder: globset.builder(),
+        rules: list.new(),
+        next_line: 1,
+        num_ignores: 0,
+        num_whitelists: 0,
+    )
+}
+
+fn trim_trailing_unescaped_spaces(line: String) -> View[String] in line noalloc {
+    let bs = string.as_bytes(line)
+    let n = list.len(bs)
+    let mut last_space: Option[u64] = None
+    let mut i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        if b == b'\\' {
+            if i + 1 >= n {
+                return string.slice(line, 0, n)
+            }
+            i += 2
+            last_space = None
+        } else if b == b' ' {
+            if option.is_none(last_space) {
+                last_space = Some(i)
+            }
+            i += 1
+        } else {
+            last_space = None
+            i += 1
+        }
+    }
+    match last_space {
+        Some(pos) => string.slice(line, 0, pos),
+        None => string.slice(line, 0, n),
+    }
+}
+
+fn strip_cr(line: String) -> View[String] in line noalloc {
+    let bs = string.as_bytes(line)
+    let n = list.len(bs)
+    if n > 0 && bs[n - 1] == b'\r' {
+        string.slice(line, 0, n - 1)
+    } else {
+        string.slice(line, 0, n)
+    }
+}
+
+fn strip_bom(line: String) -> View[String] in line noalloc {
+    let bs = string.as_bytes(line)
+    if list.len(bs) >= 3 && bs[0] == 0xEF && bs[1] == 0xBB && bs[2] == 0xBF {
+        string.slice(line, 3, list.len(bs))
+    } else {
+        string.slice(line, 0, list.len(bs))
+    }
+}
+
+fn has_doublestar_prefix(s: String) -> bool noalloc {
+    s == "**" || string.starts_with(s, "**/")
+}
+
+/// Parses and appends a single `.gitignore` line to `b`.
+pub fn add_line(mut b: Builder, raw_line: String) -> Result[(), Error] {
+    let lineno = b.next_line
+    b.next_line += 1
+
+    let no_cr = strip_cr(raw_line)
+    let clean = if lineno == 1 {
+        strip_bom(no_cr)
+    } else {
+        no_cr
+    }
+
+    if string.starts_with(clean, "#") {
+        return Ok(())
+    }
+
+    let trimmed = trim_trailing_unescaped_spaces(clean)
+    if string.byte_len(trimmed) == 0 {
+        return Ok(())
+    }
+
+    let original = string.from(trimmed)
+    let mut line_start: u64 = 0
+    let mut line_end = string.byte_len(trimmed)
+    let mut is_whitelist = false
+    let mut is_absolute = false
+    let mut is_only_dir = false
+
+    let bs = string.as_bytes(trimmed)
+    if line_end >= 2 && bs[0] == b'\\' && (bs[1] == b'!' || bs[1] == b'#') {
+        line_start = 1
+    } else {
+        if line_start < line_end && bs[line_start] == b'!' {
+            is_whitelist = true
+            line_start += 1
+        }
+        if line_start < line_end && bs[line_start] == b'/' {
+            is_absolute = true
+            line_start += 1
+        }
+    }
+
+    if line_start >= line_end {
+        return Ok(())
+    }
+
+    if bs[line_end - 1] == b'/' {
+        is_only_dir = true
+        line_end -= 1
+        if line_end > line_start && bs[line_end - 1] == b'\\' {
+            line_end -= 1
+        }
+    }
+
+    if line_start >= line_end {
+        return Ok(())
+    }
+
+    let core = string.slice(trimmed, line_start, line_end)
+    let has_slash = string.contains(core, "/")
+
+    let mut actual = string.new()
+    if !is_absolute && !has_slash && !has_doublestar_prefix(core) {
+        string.push(mut actual, "**/")
+    }
+    string.push(mut actual, core)
+
+    let opts = glob.MatchOptions(
+        case_insensitive: b.opts.case_insensitive,
+        literal_separator: true,
+        require_literal_leading_dot: false,
+        backslash_escape: true,
+        allow_unclosed_class: b.opts.allow_unclosed_class,
+        empty_alternates: false,
+        brace_expansion: false,
+        max_brace_depth: 0,
+        max_brace_expansions: 0,
+    )
+
+    let compiled_glob = match glob.compile_with(actual, opts) {
+        Ok(g) => take g,
+        Error(kind) => return Error(Error(line: lineno, kind: kind)),
+    }
+
+    let _ = globset.add(mut b.set_builder, take compiled_glob)
+    list.push(
+        mut b.rules,
+        Rule(
+            line: lineno,
+            original: take original,
+            compiled: take actual,
+            is_whitelist: is_whitelist,
+            is_only_dir: is_only_dir,
+        ),
+    )
+    if is_whitelist {
+        b.num_whitelists += 1
+    } else {
+        b.num_ignores += 1
+    }
+    Ok(())
+}
+
+/// Parses and appends every line of `content` (separated by `\n` or `\r\n`) to `b`.
+pub fn add_str(mut b: Builder, content: String) -> Result[(), Error] {
+    let mut at: u64 = 0
+    while let Some((line, next)) = string.next_line(content, at) {
+        add_line(mut b, line)?
+        at = next
+    }
+    Ok(())
+}
+
+/// Finalizes `b` into an immutable `Gitignore` matcher.
+pub fn build(take b: Builder) -> Gitignore noalloc {
+    let Builder(
+        opts: opts,
+        set_builder: set_builder,
+        rules: rules,
+        num_ignores: num_ignores,
+        num_whitelists: num_whitelists,
+        ..,
+    ) = take b
+    let IgnoreOptions(root: root_dir, ..) = take opts
+    Gitignore(
+        root: take root_dir,
+        set: globset.build(take set_builder),
+        rules: take rules,
+        num_ignores: num_ignores,
+        num_whitelists: num_whitelists,
+    )
+}
+
+/// Parses a complete `.gitignore` / `.hirselignore` document with `default_options()`.
+pub fn parse(content: String) -> Result[Gitignore, Error] {
+    parse_with(content, default_options())
+}
+
+/// Parses a complete `.gitignore` / `.hirselignore` document with custom `IgnoreOptions`.
+pub fn parse_with(content: String, opts: IgnoreOptions) -> Result[Gitignore, Error] {
+    let mut b = builder_with(opts)
+    add_str(mut b, content)?
+    Ok(build(take b))
+}
+
+/// Returns the root path associated with this matcher.
+pub fn root(gi: Gitignore) -> View[String] in gi noalloc {
+    view gi.root
+}
+
+/// Total number of active ignore and whitelist rules.
+pub fn len(gi: Gitignore) -> u64 noalloc {
+    list.len(gi.rules)
+}
+
+/// Whether this matcher has zero active rules.
+pub fn is_empty(gi: Gitignore) -> bool noalloc {
+    list.len(gi.rules) == 0
+}
+
+/// Number of ignore (non-negated) rules.
+pub fn num_ignores(gi: Gitignore) -> u64 noalloc {
+    gi.num_ignores
+}
+
+/// Number of whitelist (`!`) rules.
+pub fn num_whitelists(gi: Gitignore) -> u64 noalloc {
+    gi.num_whitelists
+}
+
+/// Returns a zero-copy view of rule `idx`, or `Option.None` if out of bounds.
+pub fn rule(gi: Gitignore, idx: u64) -> Option[View[Rule]] in gi noalloc {
+    list.get(gi.rules, idx)
+}
+
+fn trim_trailing_slashes(s: String) -> View[String] in s noalloc {
+    let bs = string.as_bytes(s)
+    let mut end = list.len(bs)
+    while end > 1 && bs[end - 1] == b'/' {
+        end -= 1
+    }
+    string.slice(s, 0, end)
+}
+
+fn strip_candidate(root_dir: String, path: String) -> View[String] in path noalloc {
+    let cur = trim_trailing_slashes(strip_leading_dot_slashes(path))
+
+    let rlen = string.byte_len(root_dir)
+    if rlen > 0 && root_dir != "." && string.contains(cur, "/") {
+        if string.starts_with(cur, root_dir) {
+            let cur_len = string.byte_len(cur)
+            if cur_len > rlen {
+                let cbs = string.as_bytes(cur)
+                if cbs[rlen] == b'/' {
+                    return string.slice(cur, rlen + 1, cur_len)
+                } else if root_dir == "/" {
+                    return string.slice(cur, 1, cur_len)
+                }
+            } else if cur_len == rlen {
+                return string.slice(cur, 0, 0)
+            }
+        }
+    }
+    cur
+}
+
+fn matched_normalized(gi: Gitignore, candidate: String, is_dir: bool) -> IgnoreMatch {
+    if list.len(gi.rules) == 0 || string.byte_len(candidate) == 0 {
+        return None
+    }
+    let hits = globset.matches(gi.set, candidate)
+    let mut i = list.len(hits)
+    while i > 0 {
+        i -= 1
+        let idx = hits[i]
+        let r = gi.rules[idx]
+        if !r.is_only_dir || is_dir {
+            if r.is_whitelist {
+                return Whitelist(idx)
+            }
+            return Ignore(idx)
+        }
+    }
+    None
+}
+
+/// Evaluates `path` directly against all rules in `gi` using last-match-wins precedence.
+///
+/// `is_dir` must be `true` when `path` is a directory so trailing-`/` rules apply.
+pub fn matched(gi: Gitignore, path: String, is_dir: bool) -> IgnoreMatch {
+    if list.len(gi.rules) == 0 {
+        return None
+    }
+    let stripped = strip_candidate(gi.root, path)
+    let candidate = if string.byte_len(stripped) == 0 {
+        trim_trailing_slashes(strip_leading_dot_slashes(path))
+    } else {
+        stripped
+    }
+    matched_normalized(gi, candidate, is_dir)
+}
+
+/// Evaluates `path` and every ancestor directory beneath `gi.root` top-down.
+///
+/// Follows Git's directory-pruning rule: if an ancestor directory is ignored,
+/// returns that `Ignore(rule_idx)` immediately because Git does not descend
+/// into ignored directories to re-include children.
+pub fn matched_path_or_parents(gi: Gitignore, path: String, is_dir: bool) -> IgnoreMatch {
+    if list.len(gi.rules) == 0 {
+        return None
+    }
+    let candidate = strip_candidate(gi.root, path)
+    if string.byte_len(candidate) == 0 {
+        return None
+    }
+    let bs = string.as_bytes(candidate)
+    let n = list.len(bs)
+    let mut i: u64 = 0
+    while i < n {
+        if bs[i] == b'/' && i > 0 {
+            let parent = string.slice(candidate, 0, i)
+            match matched_normalized(gi, parent, true) {
+                Ignore(idx) => return Ignore(idx),
+                _ => (),
+            }
+        }
+        i += 1
+    }
+    matched_normalized(gi, candidate, is_dir)
+}
+
+/// Convenience predicate: `true` iff `matched(gi, path, is_dir)` returns `Ignore(_)`.
+pub fn is_ignored(gi: Gitignore, path: String, is_dir: bool) -> bool {
+    is_match_ignored(matched(gi, path, is_dir))
+}

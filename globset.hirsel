@@ -1,0 +1,481 @@
+//! Multi-pattern glob compilation and fast pre-filtered matching (`GlobSet`).
+//!
+//! Compiles an ordered list of `glob.Glob` patterns into strategy buckets
+//! (exact literals, basename literals, exact extensions, literal prefixes,
+//! literal suffixes, required-extension pre-filtered NFAs, and general
+//! Thompson NFAs). Matching reports either boolean existence (`is_match`,
+//! `matches_all`) or all matching pattern indices in sorted ascending order
+//! (`matches`, `matches_into`).
+
+type PrefixEntry: shareable + send {
+    prefix: String,
+    index: u64,
+}
+
+type SuffixEntry: shareable + send {
+    suffix: String,
+    index: u64,
+}
+
+type IndexedGlob: shareable + send {
+    index: u64,
+    matcher: glob.Glob,
+}
+
+type BucketMap: shareable + send {
+    keys: Map[String, u64],
+    buckets: List[List[u64]],
+}
+
+fn new_bucket_map() -> BucketMap noalloc {
+    BucketMap(keys: map.new(), buckets: list.new())
+}
+
+fn push_bucket(mut bm: BucketMap, take k: String, idx: u64) {
+    if let Some(slot) = map.get(bm.keys, k) {
+        list.push(mut bm.buckets[slot], idx)
+        return
+    }
+    let slot = list.len(bm.buckets)
+    let mut xs: List[u64] = list.with_capacity(1)
+    list.push(mut xs, idx)
+    list.push(mut bm.buckets, take xs)
+    map.insert(mut bm.keys, take k, slot)
+}
+
+fn bucket_contains(bm: BucketMap, k: String) -> bool noalloc {
+    std.map.contains(bm.keys, k)
+}
+
+fn bucket_extend(bm: BucketMap, k: String, mut out: List[u64]) {
+    if let Some(slot) = map.get(bm.keys, k) {
+        let n = list.len(bm.buckets[slot])
+        for i in 0u64 .. n {
+            list.push(mut out, bm.buckets[slot][i])
+        }
+    }
+}
+
+/// Builder for constructing a `GlobSet`.
+pub opaque type Builder: shareable + send {
+    count: u64,
+    literals: BucketMap,
+    literal_lengths: u64,
+    basename_literals: BucketMap,
+    basename_lengths: u64,
+    extensions: BucketMap,
+    prefixes: List[PrefixEntry],
+    prefix_first_bytes: Inline[u64, 4],
+    suffixes: List[SuffixEntry],
+    suffix_last_bytes: Inline[u64, 4],
+    required_exts: BucketMap,
+    req_ext_globs: List[IndexedGlob],
+    general: List[IndexedGlob],
+}
+
+/// A compiled multi-pattern glob matcher with fast literal/extension/prefix/suffix
+/// pre-filtering and non-backtracking Thompson NFA fallback.
+pub opaque type GlobSet: shareable + send {
+    count: u64,
+    literals: BucketMap,
+    literal_lengths: u64,
+    basename_literals: BucketMap,
+    basename_lengths: u64,
+    extensions: BucketMap,
+    prefixes: List[PrefixEntry],
+    prefix_first_bytes: Inline[u64, 4],
+    suffixes: List[SuffixEntry],
+    suffix_last_bytes: Inline[u64, 4],
+    required_exts: BucketMap,
+    req_ext_globs: List[IndexedGlob],
+    general: List[IndexedGlob],
+}
+
+fn empty_byte_mask() -> Inline[u64, 4] noalloc {
+    [0u64, 0u64, 0u64, 0u64]
+}
+
+fn set_byte_bit(mut mask: Inline[u64, 4], b: u8) noalloc {
+    let v: u64 = int.widen(b)
+    let word = v >> 6
+    let bit = v & 63
+    mask[word] = mask[word] | (1u64 << bit)
+}
+
+fn has_byte_bit(mask: Inline[u64, 4], b: u8) -> bool noalloc {
+    let v: u64 = int.widen(b)
+    let word = v >> 6
+    let bit = v & 63
+    (mask[word] & (1u64 << bit)) != 0
+}
+
+fn len_bit(n: u64) -> u64 noalloc {
+    1u64 << (n & 63)
+}
+
+/// Returns an empty `GlobSet` that matches nothing.
+pub fn empty() -> GlobSet noalloc {
+    GlobSet(
+        count: 0,
+        literals: new_bucket_map(),
+        literal_lengths: 0,
+        basename_literals: new_bucket_map(),
+        basename_lengths: 0,
+        extensions: new_bucket_map(),
+        prefixes: list.new(),
+        prefix_first_bytes: empty_byte_mask(),
+        suffixes: list.new(),
+        suffix_last_bytes: empty_byte_mask(),
+        required_exts: new_bucket_map(),
+        req_ext_globs: list.new(),
+        general: list.new(),
+    )
+}
+
+/// Creates a new empty `Builder`.
+pub fn builder() -> Builder noalloc {
+    Builder(
+        count: 0,
+        literals: new_bucket_map(),
+        literal_lengths: 0,
+        basename_literals: new_bucket_map(),
+        basename_lengths: 0,
+        extensions: new_bucket_map(),
+        prefixes: list.new(),
+        prefix_first_bytes: empty_byte_mask(),
+        suffixes: list.new(),
+        suffix_last_bytes: empty_byte_mask(),
+        required_exts: new_bucket_map(),
+        req_ext_globs: list.new(),
+        general: list.new(),
+    )
+}
+
+/// Adds a compiled `glob.Glob` to the builder and returns its assigned index (`0 ..`).
+pub fn add(mut b: Builder, take g: glob.Glob) -> u64 {
+    let idx = b.count
+    b.count += 1
+    match glob.strategy(g) {
+        Literal(lit) => {
+            b.literal_lengths = b.literal_lengths | len_bit(string.byte_len(lit))
+            push_bucket(mut b.literals, take lit, idx)
+        },
+        BasenameLiteral(lit) => {
+            b.basename_lengths = b.basename_lengths | len_bit(string.byte_len(lit))
+            push_bucket(mut b.basename_literals, take lit, idx)
+        },
+        Extension(ext) => {
+            push_bucket(mut b.extensions, take ext, idx)
+        },
+        Prefix(pre) => {
+            {
+                let bs = string.as_bytes(pre)
+                if list.len(bs) > 0 {
+                    set_byte_bit(mut b.prefix_first_bytes, bs[0])
+                }
+            }
+            list.push(mut b.prefixes, PrefixEntry(prefix: take pre, index: idx))
+        },
+        Suffix(suf, component) => {
+            if component && string.byte_len(suf) > 1 {
+                let exact = string.from(string.slice(suf, 1, string.byte_len(suf)))
+                b.literal_lengths = b.literal_lengths | len_bit(string.byte_len(exact))
+                push_bucket(mut b.literals, take exact, idx)
+            }
+            {
+                let bs = string.as_bytes(suf)
+                if list.len(bs) > 0 {
+                    set_byte_bit(mut b.suffix_last_bytes, bs[list.len(bs) - 1])
+                }
+            }
+            list.push(mut b.suffixes, SuffixEntry(suffix: take suf, index: idx))
+        },
+        RequiredExtension(ext) => {
+            let slot = list.len(b.req_ext_globs)
+            list.push(mut b.req_ext_globs, IndexedGlob(index: idx, matcher: take g))
+            push_bucket(mut b.required_exts, take ext, slot)
+        },
+        General => {
+            list.push(mut b.general, IndexedGlob(index: idx, matcher: take g))
+        },
+    }
+    idx
+}
+
+/// Compiles `pat` with `glob.default_options()` and adds it to `b`.
+pub fn add_pattern(mut b: Builder, pat: String) -> Result[u64, glob.Error] {
+    let g = glob.compile(pat)?
+    Ok(add(mut b, take g))
+}
+
+/// Compiles `pat` with `opts` and adds it to `b`.
+pub fn add_pattern_with(
+    mut b: Builder,
+    pat: String,
+    opts: glob.MatchOptions,
+) -> Result[u64, glob.Error] {
+    let g = glob.compile_with(pat, opts)?
+    Ok(add(mut b, take g))
+}
+
+/// Finalizes `b` into an immutable `GlobSet`.
+pub fn build(take b: Builder) -> GlobSet noalloc {
+    let Builder(
+        count: count,
+        literals: literals,
+        literal_lengths: literal_lengths,
+        basename_literals: basename_literals,
+        basename_lengths: basename_lengths,
+        extensions: extensions,
+        prefixes: prefixes,
+        prefix_first_bytes: prefix_first_bytes,
+        suffixes: suffixes,
+        suffix_last_bytes: suffix_last_bytes,
+        required_exts: required_exts,
+        req_ext_globs: req_ext_globs,
+        general: general,
+    ) = take b
+    GlobSet(
+        count: count,
+        literals: take literals,
+        literal_lengths: literal_lengths,
+        basename_literals: take basename_literals,
+        basename_lengths: basename_lengths,
+        extensions: take extensions,
+        prefixes: take prefixes,
+        prefix_first_bytes: prefix_first_bytes,
+        suffixes: take suffixes,
+        suffix_last_bytes: suffix_last_bytes,
+        required_exts: take required_exts,
+        req_ext_globs: take req_ext_globs,
+        general: take general,
+    )
+}
+
+/// Compiles a list of glob pattern strings with `glob.default_options()`.
+pub fn compile(patterns: List[String]) -> Result[GlobSet, glob.Error] {
+    compile_with(patterns, glob.default_options())
+}
+
+/// Compiles a list of glob pattern strings with `opts`.
+pub fn compile_with(
+    patterns: List[String],
+    opts: glob.MatchOptions,
+) -> Result[GlobSet, glob.Error] {
+    let mut b = builder()
+    for i in 0u64 .. list.len(patterns) {
+        let _ = add_pattern_with(mut b, patterns[i], opts)?
+    }
+    Ok(build(take b))
+}
+
+/// Number of patterns in the set.
+pub fn len(set: GlobSet) -> u64 noalloc {
+    set.count
+}
+
+/// Whether the set contains zero patterns.
+pub fn is_empty(set: GlobSet) -> bool noalloc {
+    set.count == 0
+}
+
+fn path_basename(path: String) -> View[String] in path noalloc {
+    let bs = string.as_bytes(path)
+    let n = list.len(bs)
+    let mut i = n
+    while i > 0 {
+        i -= 1
+        if bs[i] == b'/' {
+            return string.slice(path, i + 1, n)
+        }
+    }
+    string.slice(path, 0, n)
+}
+
+fn basename_ext(base: String) -> View[String] in base noalloc {
+    let bs = string.as_bytes(base)
+    let n = list.len(bs)
+    if n == 0 {
+        return string.slice(base, 0, 0)
+    }
+    let mut i = n
+    while i > 0 {
+        i -= 1
+        if bs[i] == b'.' {
+            return string.slice(base, i, n)
+        }
+    }
+    string.slice(base, 0, 0)
+}
+
+/// Returns `true` if any pattern in `set` matches `path`.
+pub fn is_match(set: GlobSet, path: String) -> bool {
+    if set.count == 0 {
+        return false
+    }
+    let bs = string.as_bytes(path)
+    let plen = list.len(bs)
+    let base = path_basename(path)
+    let blen = string.byte_len(base)
+    let ext = basename_ext(base)
+
+    // 1. Exact extensions
+    if string.byte_len(ext) > 0 && bucket_contains(set.extensions, ext) {
+        return true
+    }
+
+    // 2. Basename literals
+    if blen > 0 && (set.basename_lengths & len_bit(blen)) != 0 {
+        if bucket_contains(set.basename_literals, base) {
+            return true
+        }
+    }
+
+    // 3. Exact full-path literals
+    if (set.literal_lengths & len_bit(plen)) != 0 {
+        if bucket_contains(set.literals, path) {
+            return true
+        }
+    }
+
+    // 4. Literal prefixes
+    if plen > 0 && list.len(set.prefixes) > 0 && has_byte_bit(set.prefix_first_bytes, bs[0]) {
+        for i in 0u64 .. list.len(set.prefixes) {
+            if string.starts_with(path, set.prefixes[i].prefix) {
+                return true
+            }
+        }
+    }
+
+    // 5. Literal suffixes
+    if plen > 0 && list.len(set.suffixes) > 0 && has_byte_bit(set.suffix_last_bytes, bs[plen - 1]) {
+        for i in 0u64 .. list.len(set.suffixes) {
+            if string.ends_with(path, set.suffixes[i].suffix) {
+                return true
+            }
+        }
+    }
+
+    // 6. Required-extension pre-filtered NFAs
+    if string.byte_len(ext) > 0 {
+        if let Some(bucket_idx) = map.get(set.required_exts.keys, ext) {
+            let n = list.len(set.required_exts.buckets[bucket_idx])
+            for i in 0u64 .. n {
+                let slot = set.required_exts.buckets[bucket_idx][i]
+                if glob.is_match(set.req_ext_globs[slot].matcher, path) {
+                    return true
+                }
+            }
+        }
+    }
+
+    // 7. General Thompson NFAs
+    for i in 0u64 .. list.len(set.general) {
+        if glob.is_match(set.general[i].matcher, path) {
+            return true
+        }
+    }
+
+    false
+}
+
+fn cmp_u64(a: u64, b: u64) -> Order noalloc {
+    if a < b {
+        Less
+    } else if a > b {
+        Greater
+    } else {
+        Equal
+    }
+}
+
+/// Clears `out` and fills it with the sorted, deduplicated indices (`0 .. len`)
+/// of every pattern in `set` that matches `path`.
+pub fn matches_into(set: GlobSet, path: String, mut out: List[u64]) {
+    list.clear(mut out)
+    if set.count == 0 {
+        return
+    }
+    let bs = string.as_bytes(path)
+    let plen = list.len(bs)
+    let base = path_basename(path)
+    let blen = string.byte_len(base)
+    let ext = basename_ext(base)
+
+    // 1. Exact extensions
+    if string.byte_len(ext) > 0 {
+        bucket_extend(set.extensions, ext, mut out)
+    }
+
+    // 2. Basename literals
+    if blen > 0 && (set.basename_lengths & len_bit(blen)) != 0 {
+        bucket_extend(set.basename_literals, base, mut out)
+    }
+
+    // 3. Exact full-path literals
+    if (set.literal_lengths & len_bit(plen)) != 0 {
+        bucket_extend(set.literals, path, mut out)
+    }
+
+    // 4. Literal prefixes
+    if plen > 0 && list.len(set.prefixes) > 0 && has_byte_bit(set.prefix_first_bytes, bs[0]) {
+        for i in 0u64 .. list.len(set.prefixes) {
+            if string.starts_with(path, set.prefixes[i].prefix) {
+                list.push(mut out, set.prefixes[i].index)
+            }
+        }
+    }
+
+    // 5. Literal suffixes
+    if plen > 0 && list.len(set.suffixes) > 0 && has_byte_bit(set.suffix_last_bytes, bs[plen - 1]) {
+        for i in 0u64 .. list.len(set.suffixes) {
+            if string.ends_with(path, set.suffixes[i].suffix) {
+                list.push(mut out, set.suffixes[i].index)
+            }
+        }
+    }
+
+    // 6. Required-extension pre-filtered NFAs
+    if string.byte_len(ext) > 0 {
+        if let Some(bucket_idx) = map.get(set.required_exts.keys, ext) {
+            let n = list.len(set.required_exts.buckets[bucket_idx])
+            for i in 0u64 .. n {
+                let slot = set.required_exts.buckets[bucket_idx][i]
+                if glob.is_match(set.req_ext_globs[slot].matcher, path) {
+                    list.push(mut out, set.req_ext_globs[slot].index)
+                }
+            }
+        }
+    }
+
+    // 7. General Thompson NFAs
+    for i in 0u64 .. list.len(set.general) {
+        if glob.is_match(set.general[i].matcher, path) {
+            list.push(mut out, set.general[i].index)
+        }
+    }
+
+    if list.len(out) > 1 {
+        list.sort(mut out, cmp_u64)
+        list.dedup(mut out)
+    }
+}
+
+/// Returns the sorted, deduplicated indices (`0 .. len`) of every pattern in
+/// `set` that matches `path`.
+pub fn matches(set: GlobSet, path: String) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    matches_into(set, path, mut out)
+    take out
+}
+
+/// Returns `true` if every pattern in `set` matches `path`.
+///
+/// Vacuously returns `true` for an empty `GlobSet`.
+pub fn matches_all(set: GlobSet, path: String) -> bool {
+    if set.count == 0 {
+        return true
+    }
+    let m = matches(set, path)
+    list.len(m) == set.count
+}

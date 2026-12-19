@@ -1,0 +1,273 @@
+//! Comprehensive law suite for `hirsel.ai/glob` (`gitignore` module).
+//!
+//! Ports the BurntSushi `ripgrep/crates/ignore/src/gitignore.rs` test suite
+//! and verifies `gitignore(5)` semantics: comments, BOM & CRLF handling,
+//! escaped trailing spaces, `!` negation rules, bare `!` no-op, trailing `/`
+//! dir-only rules, leading/internal `/` anchoring, last-match-wins precedence,
+//! `IgnoreMatch` rule indices, and top-down parent-directory pruning.
+
+fn gi_with_root(root_dir: String, content: String) -> Result[gitignore.Gitignore, String] {
+    let mut opts = gitignore.default_options()
+    opts.root = string.from(root_dir)
+    match gitignore.parse_with(content, take opts) {
+        Ok(gi) => Ok(take gi),
+        Error(_) => Error(string.from("gitignore parse failed")),
+    }
+}
+
+fn check_ig(
+    root_dir: String,
+    rules: String,
+    path: String,
+    is_dir: bool,
+    want_ignored: bool,
+    msg: String,
+) -> Result[(), String] {
+    let gi = gi_with_root(root_dir, rules)?
+    let got = gitignore.is_ignored(gi, path, is_dir)
+    if got == want_ignored {
+        Ok(())
+    } else {
+        Error(string.from(msg))
+    }
+}
+
+@test
+pub fn gitignore_ripgrep_ignored_suite() -> Result[(), String] {
+    let root = "/home/foobar/rust/rg"
+
+    check_ig(root, "months", "months", false, true, "ig1")?
+    check_ig(root, "*.lock", "Cargo.lock", false, true, "ig2")?
+    check_ig(root, "*.rs", "src/main.rs", false, true, "ig3")?
+    check_ig(root, "src/*.rs", "src/main.rs", false, true, "ig4")?
+    check_ig(root, "/*.c", "cat-file.c", false, true, "ig5")?
+    check_ig(root, "/src/*.rs", "src/main.rs", false, true, "ig6")?
+    check_ig(root, "!src/main.rs\n*.rs", "src/main.rs", false, true, "ig7")?
+    check_ig(root, "foo/", "foo", true, true, "ig8")?
+    check_ig(root, "**/foo", "foo", false, true, "ig9")?
+    check_ig(root, "**/foo", "src/foo", false, true, "ig10")?
+    check_ig(root, "**/foo/**", "src/foo/bar", false, true, "ig11")?
+    check_ig(root, "**/foo/**", "wat/src/foo/bar/baz", false, true, "ig12")?
+    check_ig(root, "**/foo/bar", "foo/bar", false, true, "ig13")?
+    check_ig(root, "**/foo/bar", "src/foo/bar", false, true, "ig14")?
+    check_ig(root, "abc/**", "abc/x", false, true, "ig15")?
+    check_ig(root, "abc/**", "abc/x/y", false, true, "ig16")?
+    check_ig(root, "abc/**", "abc/x/y/z", false, true, "ig17")?
+    check_ig(root, "a/**/b", "a/b", false, true, "ig18")?
+    check_ig(root, "a/**/b", "a/x/b", false, true, "ig19")?
+    check_ig(root, "a/**/b", "a/x/y/b", false, true, "ig20")?
+    check_ig(root, "\\!xy", "!xy", false, true, "ig21")?
+    check_ig(root, "\\#foo", "#foo", false, true, "ig22")?
+    check_ig(root, "foo", "./foo", false, true, "ig23")?
+    check_ig(root, "target", "grep/target", false, true, "ig24")?
+    check_ig(root, "Cargo.lock", "./tabwriter-bin/Cargo.lock", false, true, "ig25")?
+    check_ig(root, "/foo/bar/baz", "./foo/bar/baz", false, true, "ig26")?
+    check_ig(root, "foo/", "xyz/foo", true, true, "ig27")?
+    check_ig("./src", "/llvm/", "./src/llvm", true, true, "ig28")?
+    check_ig(root, "node_modules/ ", "node_modules", true, true, "ig29")?
+    check_ig(root, "**/", "foo/bar", true, true, "ig30")?
+    check_ig(root, "path1/*", "path1/foo", false, true, "ig31")?
+    check_ig(root, ".a/b", ".a/b", false, true, "ig32")?
+    check_ig("./", ".a/b", ".a/b", false, true, "ig33")?
+    check_ig(".", ".a/b", ".a/b", false, true, "ig34")?
+    check_ig("./.", ".a/b", ".a/b", false, true, "ig35")?
+    check_ig("././", ".a/b", ".a/b", false, true, "ig36")?
+    check_ig("././.", ".a/b", ".a/b", false, true, "ig37")?
+    check_ig(root, "\\[", "[", false, true, "ig38")?
+    check_ig(root, "\\?", "?", false, true, "ig39")?
+    check_ig(root, "\\*", "*", false, true, "ig40")?
+    check_ig(root, "\\a", "a", false, true, "ig41")?
+    check_ig(root, "s*.rs", "sfoo.rs", false, true, "ig42")?
+    check_ig(root, "**", "foo.rs", false, true, "ig43")?
+    check_ig(root, "**/**/*", "a/foo.rs", false, true, "ig44")?
+    Ok(())
+}
+
+@test
+pub fn gitignore_ripgrep_not_ignored_and_edge_suite() -> Result[(), String] {
+    let root = "/home/foobar/rust/rg"
+
+    check_ig(root, "amonths", "months", false, false, "ignot1")?
+    check_ig(root, "monthsa", "months", false, false, "ignot2")?
+    check_ig(root, "/src/*.rs", "src/grep/src/main.rs", false, false, "ignot3")?
+    check_ig(root, "/*.c", "mozilla-sha1/sha1.c", false, false, "ignot4")?
+    check_ig(root, "*.rs\n!src/main.rs", "src/main.rs", false, false, "ignot6")?
+    check_ig(root, "foo/", "foo", false, false, "ignot7")?
+    check_ig(root, "**/foo/**", "wat/src/afoo/bar/baz", false, false, "ignot8")?
+    check_ig(root, "**/foo/**", "wat/src/fooa/bar/baz", false, false, "ignot9")?
+    check_ig(root, "**/foo/bar", "foo/src/bar", false, false, "ignot10")?
+    check_ig(root, "#foo", "#foo", false, false, "ignot11")?
+    check_ig(root, "\n\n\n", "foo", false, false, "ignot12")?
+    check_ig(root, "foo/**", "foo", true, false, "ignot13")?
+    check_ig(
+        "./third_party/protobuf",
+        "m4/ltoptions.m4",
+        "./third_party/protobuf/csharp/src/packages/repositories.config",
+        false,
+        false,
+        "ignot14",
+    )?
+    check_ig(root, "!/bar", "foo/bar", false, false, "ignot15")?
+    check_ig(root, "*\n!**/", "foo", true, false, "ignot16")?
+    check_ig(root, "src/*.rs", "src/grep/src/main.rs", false, false, "ignot17")?
+    check_ig(root, "path1/*", "path2/path1/foo", false, false, "ignot18")?
+    check_ig(root, "s*.rs", "src/foo.rs", false, false, "ignot19")?
+
+    // Bare "!" no-op (gitignore(5) & ripgrep regression)
+    check_ig(root, ".venv\n!", "a/.venv", false, true, "bare negation 1")?
+    check_ig(root, "*.tmp\n!", "a/x.tmp", false, true, "bare negation 2")?
+    check_ig(root, "!\n*.tmp", "a/x.tmp", false, true, "bare negation 3")?
+    check_ig(root, "!", "a/x.tmp", false, false, "bare negation only")?
+
+    // Issue 2745 escaped metacharacters inside class
+    check_ig(
+        root,
+        "*[\\<\\>\\:\\\"\\/\\\\\\|\\?\\*]*",
+        "folder/bar.txt",
+        false,
+        false,
+        "issue 2745 1",
+    )?
+    check_ig(root, "*[\\<\\>\\:\\\"\\/\\\\\\|\\?\\*]*", "foo.txt", false, false, "issue 2745 2")?
+    check_ig(root, "*[\\<\\>\\:\\\"\\/\\\\\\|\\?\\*]*", "foo:bar.txt", false, true, "issue 2745 3")?
+
+    // Trailing spaces & escaped trailing spaces
+    check_ig(root, "foo\\   ", "foo ", false, true, "trailing spaces after escaped space hit")?
+    check_ig(root, "foo\\   ", "foo", false, false, "trailing spaces after escaped space miss 1")?
+    check_ig(root, "foo\\   ", "foo  ", false, false, "trailing spaces after escaped space miss 2")?
+    check_ig(root, "foo  ", "foo", false, true, "trailing unescaped spaces hit")?
+    check_ig(root, "foo  ", "foo ", false, false, "trailing unescaped spaces miss")?
+    check_ig(root, "foo\\ ", "foo ", false, true, "trailing escaped space hit")?
+    check_ig(root, "foo\\ ", "foo", false, false, "trailing escaped space miss")?
+
+    // Regression 106: whitespace-only line
+    check_ig("/", " ", " ", false, false, "regression 106")?
+
+    // UTF-8 BOM and CRLF handling
+    let bom_doc = "\u{feff}before\r\n# comment\r\nafter\r\nspace\\ \r\n"
+    let gi_bom = option.unwrap(result.ok(gitignore.parse(bom_doc)))
+    if !gitignore.is_ignored(gi_bom, "before", false)
+        || !gitignore.is_ignored(gi_bom, "after", false)
+        || !gitignore.is_ignored(gi_bom, "space ", false)
+        || gitignore.is_ignored(gi_bom, "# comment", false) {
+        return Error(string.from("bom and crlf handling"))
+    }
+
+    // Case-insensitive option
+    let mut ci_opts = gitignore.default_options()
+    ci_opts.case_insensitive = true
+    let gi_ci = option.unwrap(result.ok(gitignore.parse_with("*.html\n", take ci_opts)))
+    if !gitignore.is_ignored(gi_ci, "foo.html", false)
+        || !gitignore.is_ignored(gi_ci, "foo.HTML", false)
+        || gitignore.is_ignored(gi_ci, "foo.htm", false) {
+        return Error(string.from("gitignore case_insensitive"))
+    }
+    check_ig(root, "*.html", "foo.html", false, true, "cs1")?
+    check_ig(root, "*.html", "foo.HTML", false, false, "cs2")?
+
+    // Literal braces in .gitignore do not error (gitignore(5))
+    check_ig(root, "{draft}\n[unclosed", "{draft}", false, true, "literal braces")?
+    check_ig(root, "{draft}\n[unclosed", "[unclosed", false, true, "unclosed class literal")?
+    Ok(())
+}
+
+@test
+pub fn gitignore_precedence_indices_and_parents_suite() -> Result[(), String] {
+    // Exact IgnoreMatch variant & rule index tracking + last-match-wins precedence
+    let doc = "# header\n*.log\n!important.log\nbuild/\n!build/keep.txt\n*.log\n"
+    let gi = option.unwrap(result.ok(gitignore.parse(doc)))
+    if gitignore.len(gi) != 5
+        || gitignore.num_ignores(gi) != 3
+        || gitignore.num_whitelists(gi) != 2 {
+        return Error(string.from("rule counts"))
+    }
+
+    // Rule 4 (`*.log` at line 6) overrides rule 1 (`!important.log` at line 3)
+    match gitignore.matched(gi, "important.log", false) {
+        Ignore(4) => (),
+        _ => return Error(string.from("last-match-wins should pick rule 4")),
+    }
+    // Check rule metadata
+    match gitignore.rule(gi, 1) {
+        Some(r) if r.line == 3 && r.is_whitelist && !r.is_only_dir => (),
+        _ => return Error(string.from("rule 1 metadata")),
+    }
+    match gitignore.rule(gi, 2) {
+        Some(r) if r.line == 4 && !r.is_whitelist && r.is_only_dir => (),
+        _ => return Error(string.from("rule 2 metadata")),
+    }
+
+    // Dir-only rule 2 (`build/`) does NOT match file "build", DOES match dir "build"
+    match gitignore.matched(gi, "build", false) {
+        None => (),
+        _ => return Error(string.from("dir-only rule must not match file")),
+    }
+    match gitignore.matched(gi, "build", true) {
+        Ignore(2) => (),
+        _ => return Error(string.from("dir-only rule must match dir")),
+    }
+
+    // Direct match on "build/keep.txt" sees Whitelist(3)
+    match gitignore.matched(gi, "build/keep.txt", false) {
+        Whitelist(3) => (),
+        _ => return Error(string.from("direct match should whitelist build/keep.txt")),
+    }
+
+    // Top-down matched_path_or_parents enforces Git directory-pruning:
+    // ancestor "build" is ignored by rule 2, so "build/keep.txt" stays ignored!
+    match gitignore.matched_path_or_parents(gi, "build/keep.txt", false) {
+        Ignore(2) => (),
+        _ => return Error(string.from("parent pruning should ignore build/keep.txt via rule 2")),
+    }
+
+    // When parent dir itself is NOT ignored (`dist/*` + `!dist/keep.txt`), re-inclusion works!
+    let gi2 = option.unwrap(result.ok(gitignore.parse("dist/*\n!dist/keep.txt\n")))
+    match gitignore.matched_path_or_parents(gi2, "dist/keep.txt", false) {
+        Whitelist(1) => (),
+        _ => return Error(string.from("unignored parent allows child whitelist")),
+    }
+    match gitignore.matched_path_or_parents(gi2, "dist/drop.txt", false) {
+        Ignore(0) => (),
+        _ => return Error(string.from("dist/drop.txt ignored")),
+    }
+
+    // Root directory edge cases (ripgrep issue 1764)
+    let roots: List[String] = ["/home/andrew/foo", "src/foo", "./src/foo"]
+    for i in 0u64 .. list.len(roots) {
+        let r = roots[i]
+        let g = gi_with_root(r, "foo/")?
+        if !gitignore.is_ignored(g, r, true) {
+            return Error(string.from("root dir unanchored match"))
+        }
+        if gitignore.is_ignored(g, r, false) {
+            return Error(string.from("root dir not dir"))
+        }
+        let mut child = string.from(r)
+        string.push(mut child, "/foo")
+        if !gitignore.is_ignored(g, child, true) {
+            return Error(string.from("root child match"))
+        }
+        if !gitignore.is_match_none(gitignore.matched_path_or_parents(g, r, true)) {
+            return Error(string.from("root itself has no parent match"))
+        }
+
+        let g_anchored = gi_with_root(r, "/foo/")?
+        if gitignore.is_ignored(g_anchored, r, true) {
+            return Error(string.from("root dir anchored no match"))
+        }
+        if !gitignore.is_ignored(g_anchored, child, true) {
+            return Error(string.from("root child anchored match"))
+        }
+    }
+
+    // Empty builder preserves root
+    let mut opts_empty = gitignore.default_options()
+    opts_empty.root = string.from("/home/foobar/rust/rg")
+    let gi_empty = gitignore.build(gitignore.builder_with(take opts_empty))
+    if gitignore.root(gi_empty) != "/home/foobar/rust/rg"
+        || !gitignore.is_empty(gi_empty)
+        || gitignore.len(gi_empty) != 0 {
+        return Error(string.from("empty builder preserves root"))
+    }
+    Ok(())
+}

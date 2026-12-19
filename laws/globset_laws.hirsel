@@ -1,0 +1,259 @@
+//! Comprehensive law suite for `hirsel.ai/glob` (`globset` module).
+//!
+//! Ports the BurntSushi `ripgrep/crates/globset` (`src/lib.rs`) test suite
+//! and adds a differential oracle checking `GlobSet` pre-filtering against
+//! per-glob Thompson NFA evaluation across every strategy bucket.
+
+fn check_indices(got: List[u64], want: List[u64], msg: String) -> Result[(), String] {
+    if list.len(got) != list.len(want) {
+        return Error(string.from(msg))
+    }
+    for i in 0u64 .. list.len(got) {
+        if got[i] != want[i] {
+            return Error(string.from(msg))
+        }
+    }
+    Ok(())
+}
+
+@test
+pub fn globset_core_and_empty_suite() -> Result[(), String] {
+    let empty = globset.empty()
+    if !globset.is_empty(empty) || globset.len(empty) != 0 {
+        return Error(string.from("empty metadata"))
+    }
+    if globset.is_match(empty, "") || globset.is_match(empty, "a") {
+        return Error(string.from("empty should not match"))
+    }
+    if !globset.matches_all(empty, "a") {
+        return Error(string.from("empty matches_all is vacuously true"))
+    }
+    check_indices(globset.matches(empty, "a"), list.new(), "empty matches list")?
+
+    let set = match globset.compile(["src/**/*.rs", "*.c", "src/lib.rs"]) {
+        Ok(s) => take s,
+        Error(_) => return Error(string.from("compile set failed")),
+    }
+    if globset.len(set) != 3 || globset.is_empty(set) {
+        return Error(string.from("set len 3"))
+    }
+    if !globset.is_match(set, "foo.c")
+        || !globset.is_match(set, "src/foo.c")
+        || globset.is_match(set, "foo.rs")
+        || globset.is_match(set, "tests/foo.rs")
+        || !globset.is_match(set, "src/foo.rs")
+        || !globset.is_match(set, "src/grep/src/main.rs") {
+        return Error(string.from("set_works is_match"))
+    }
+    if globset.matches_all(set, "src/lib.rs") || globset.matches_all(set, "src/a/b.c") {
+        return Error(string.from("set_works matches_all"))
+    }
+    check_indices(globset.matches(set, "src/lib.rs"), [0u64, 2u64], "set_works indices")?
+    Ok(())
+}
+
+@test
+pub fn globset_all_strategy_buckets_suite() -> Result[(), String] {
+    // Literals
+    let lits = option.unwrap(result.ok(globset.compile(["abc", "def"])))
+    if globset.matches_all(lits, "abc") || globset.matches_all(lits, "def") {
+        return Error(string.from("matches_all_literals 2"))
+    }
+    let lit1 = option.unwrap(result.ok(globset.compile(["abc"])))
+    if !globset.matches_all(lit1, "abc") {
+        return Error(string.from("matches_all_literals 1"))
+    }
+
+    // Basename literals
+    let blits = option.unwrap(result.ok(globset.compile(["**/abc", "**/a.c"])))
+    if globset.matches_all(blits, "foo/abc") || globset.matches_all(blits, "foo/a.c") {
+        return Error(string.from("matches_all_basename_literals 2"))
+    }
+    let blit1 = option.unwrap(result.ok(globset.compile(["**/a.c"])))
+    if !globset.matches_all(blit1, "foo/a.c") {
+        return Error(string.from("matches_all_basename_literals 1"))
+    }
+
+    // Extensions
+    let exts = option.unwrap(result.ok(globset.compile(["**/*.rs", "**/*.c"])))
+    if globset.matches_all(exts, "foo/a.rs") || globset.matches_all(exts, "foo/a.c") {
+        return Error(string.from("matches_all_extensions 2"))
+    }
+    let exts_both = option.unwrap(result.ok(globset.compile(["**/*.rs", "*.rs"])))
+    if !globset.matches_all(exts_both, "foo/a.rs") {
+        return Error(string.from("matches_all_extensions both"))
+    }
+
+    // Required extensions
+    let reqs = option.unwrap(result.ok(globset.compile(["*.rs", "**/m*.rs", "a/*.rs"])))
+    if !globset.matches_all(reqs, "a/main.rs") {
+        return Error(string.from("matches_all_required_extensions hit"))
+    }
+    if globset.matches_all(reqs, "main.rs") || globset.matches_all(reqs, "a/lib.rs") {
+        return Error(string.from("matches_all_required_extensions miss"))
+    }
+
+    // Prefixes
+    let pres = option.unwrap(result.ok(globset.compile(["a*", "ab*", "ab/c*"])))
+    if !globset.matches_all(pres, "ab/c/def") || !globset.matches_all(pres, "ab/cd") {
+        return Error(string.from("matches_all_prefix hit"))
+    }
+    if globset.matches_all(pres, "abc")
+        || globset.matches_all(pres, "ab/x")
+        || globset.matches_all(pres, "a") {
+        return Error(string.from("matches_all_prefix miss"))
+    }
+
+    // Suffixes
+    let sufs = option.unwrap(result.ok(globset.compile(["*.rs", "*s", "*/main.rs"])))
+    if !globset.matches_all(sufs, "a/b/c/main.rs") {
+        return Error(string.from("matches_all_suffix hit"))
+    }
+    if globset.matches_all(sufs, "foo.rs") || globset.matches_all(sufs, "as") {
+        return Error(string.from("matches_all_suffix miss"))
+    }
+
+    // General / mixed options
+    let mut b = globset.builder()
+    let mut ci = glob.default_options()
+    ci.case_insensitive = true
+    let _ = option.unwrap(result.ok(globset.add_pattern_with(mut b, "c*", ci)))
+    let _ = option.unwrap(result.ok(globset.add_pattern(mut b, "*{rs,c}")))
+    let gen = globset.build(take b)
+    if !globset.matches_all(gen, "c/main.rs") || !globset.matches_all(gen, "C/main.c") {
+        return Error(string.from("matches_all_general hit"))
+    }
+    if globset.matches_all(gen, "Ca") || globset.matches_all(gen, "foo.c") {
+        return Error(string.from("matches_all_general miss"))
+    }
+
+    // Basename regex + path rules with literal_separator
+    let mut ls = glob.default_options()
+    ls.literal_separator = true
+    let bset = option
+        .unwrap(result.ok(globset.compile_with(["**/.venv*", "**/*.py[cod]", "src/*"], ls)))
+    check_indices(globset.matches(bset, "src/module.pyc"), [1u64, 2u64], "bset 1")?
+    check_indices(globset.matches(bset, "src/nested/module.pyc"), [1u64], "bset 2")?
+    check_indices(globset.matches(bset, "src/.venv-new"), [0u64, 2u64], "bset 3")?
+    if !globset.matches_all(bset, "src/.venv.pyc")
+        || globset.matches_all(bset, "src/nested/.venv.pyc") {
+        return Error(string.from("bset matches_all"))
+    }
+    Ok(())
+}
+
+@test
+pub fn globset_reuse_length_filter_and_oracle_suite() -> Result[(), String] {
+    // Buffer reuse via matches_into does not remember prior results
+    let set = option.unwrap(result.ok(globset.compile(["*foo*", "*bar*", "*quux*"])))
+    let mut buf: List[u64] = list.new()
+    globset.matches_into(set, "ZfooZquuxZ", mut buf)
+    check_indices(buf, [0u64, 2u64], "reuse 1")?
+    globset.matches_into(set, "nada", mut buf)
+    check_indices(buf, list.new(), "reuse 2 cleared")?
+
+    // Literal length mod-64 bitmask filter edge lengths (0, 1, 63, 64, 65, 127, 128, 129)
+    let lengths: List[u64] = [0u64, 1u64, 63u64, 64u64, 65u64, 127u64, 128u64, 129u64]
+    let mut b = globset.builder()
+    for i in 0u64 .. list.len(lengths) {
+        let mut s = string.new()
+        string.push_repeat(mut s, "a", lengths[i])
+        let _ = option.unwrap(result.ok(globset.add_pattern(mut b, s)))
+    }
+    let _ = option.unwrap(result.ok(globset.add_pattern(mut b, "é.py")))
+    let _ = option.unwrap(result.ok(globset.add_pattern(mut b, "foo\\*bar")))
+    let lset = globset.build(take b)
+
+    for i in 0u64 .. list.len(lengths) {
+        let mut s = string.new()
+        string.push_repeat(mut s, "a", lengths[i])
+        if !globset.is_match(lset, s) {
+            return Error(string.from("length filter hit"))
+        }
+        check_indices(globset.matches(lset, s), [i], "length filter idx")?
+    }
+    check_indices(globset.matches(lset, "é.py"), [8u64], "unicode literal")?
+    check_indices(globset.matches(lset, "foo*bar"), [9u64], "escaped literal")?
+    let non_lengths: List[u64] = [2u64, 62u64, 66u64, 126u64, 130u64]
+    for i in 0u64 .. list.len(non_lengths) {
+        let mut s = string.new()
+        string.push_repeat(mut s, "a", non_lengths[i])
+        if globset.is_match(lset, s) {
+            return Error(string.from("length filter miss"))
+        }
+    }
+
+    // Duplicate patterns preserve both indices and matches_all
+    let mut s65 = string.new()
+    string.push_repeat(mut s65, "a", 65)
+    let dup = option.unwrap(result.ok(globset.compile([string.from(s65), string.from(s65)])))
+    if !globset.matches_all(dup, s65) {
+        return Error(string.from("dup matches_all"))
+    }
+    check_indices(globset.matches(dup, s65), [0u64, 1u64], "dup indices")?
+
+    // Differential oracle: GlobSet must agree 100% with per-glob NFA evaluation
+    let patterns: List[
+        String,
+    ] = [
+        "Cargo.toml",
+        "**/Cargo.lock",
+        "*.rs",
+        "**/*.hirsel",
+        "src/**",
+        "**/foo/bar",
+        "**/*_test",
+        "src/**/*.rs",
+        "tests/**/test_*.hirsel",
+        "{README,LICENSE}*",
+        "a[0-9]b",
+        "",
+    ]
+    let oracle_set = option.unwrap(result.ok(globset.compile(patterns)))
+    let mut individual: List[glob.Glob] = list.new()
+    for i in 0u64 .. list.len(patterns) {
+        let g = option.unwrap(result.ok(glob.compile(patterns[i])))
+        list.push(mut individual, take g)
+    }
+
+    let probes: List[
+        String,
+    ] = [
+        "",
+        "Cargo.toml",
+        "Cargo.lock",
+        "sub/Cargo.lock",
+        "main.rs",
+        ".rs",
+        "src/main.rs",
+        "src/deep/mod.rs",
+        "src/",
+        "src/foo/bar",
+        "foo/bar",
+        "foofoo/bar",
+        "a/b/unit_test",
+        "tests/sub/test_1.hirsel",
+        "laws/glob_laws.hirsel",
+        "README.md",
+        "LICENSE",
+        "a5b",
+        "aXb",
+        "unrelated/file.txt",
+    ]
+    for p in 0u64 .. list.len(probes) {
+        let path = probes[p]
+        let mut want: List[u64] = list.new()
+        for k in 0u64 .. list.len(individual) {
+            if glob.is_match(individual[k], path) {
+                list.push(mut want, k)
+            }
+        }
+        let got = globset.matches(oracle_set, path)
+        check_indices(got, want, "differential oracle indices mismatch")?
+        let want_any = list.len(want) > 0
+        if globset.is_match(oracle_set, path) != want_any {
+            return Error(string.from("differential oracle is_match mismatch"))
+        }
+    }
+    Ok(())
+}

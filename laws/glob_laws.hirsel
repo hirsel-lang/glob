@@ -1,0 +1,927 @@
+//! Comprehensive law suite for `hirsel.ai/glob` (`glob` module).
+//!
+//! Ports test vectors from:
+//! - BurntSushi `ripgrep/crates/globset` (`src/glob.rs`)
+//! - Git `t/t3070-wildmatch.sh` (wildmatch, iwildmatch, pathmatch, ipathmatch,
+//!   POSIX character classes, backslash escapes, recursion, and exponential-time
+//!   ReDoS test)
+//! Plus dedicated tests for:
+//! - Non-backtracking ReDoS immunity on pathological patterns
+//! - Brace-bomb refusal (`BraceExpansionLimit` & `TooManyNestedAlternates`)
+//! - `require_literal_leading_dot` semantics across `*`, `?`, `[...]`, and `**`
+//! - Unicode scalar & case-insensitive matching
+//! - `MatchStrategy` classification and `glob.escape`
+
+fn expect_match(
+    pat: String,
+    path: String,
+    opts: glob.MatchOptions,
+    want: bool,
+    msg: String,
+) -> Result[(), String] {
+    match glob.compile_with(pat, opts) {
+        Ok(g) => {
+            let got = glob.is_match(g, path)
+            if got == want {
+                Ok(())
+            } else {
+                Error(string.from(msg))
+            }
+        },
+        Error(_) => Error(string.from(msg)),
+    }
+}
+
+fn expect_err(
+    pat: String,
+    opts: glob.MatchOptions,
+    want: glob.Error,
+    msg: String,
+) -> Result[(), String] {
+    match glob.compile_with(pat, opts) {
+        Error(e) if e == want => Ok(()),
+        _ => Error(string.from(msg)),
+    }
+}
+
+fn opts_default() -> glob.MatchOptions noalloc {
+    glob.default_options()
+}
+
+fn opts_casei() -> glob.MatchOptions noalloc {
+    let mut o = glob.default_options()
+    o.case_insensitive = true
+    o
+}
+
+fn opts_litsep() -> glob.MatchOptions noalloc {
+    let mut o = glob.default_options()
+    o.literal_separator = true
+    o
+}
+
+fn opts_litsep_casei() -> glob.MatchOptions noalloc {
+    let mut o = glob.default_options()
+    o.literal_separator = true
+    o.case_insensitive = true
+    o
+}
+
+fn opts_nobs() -> glob.MatchOptions noalloc {
+    let mut o = glob.default_options()
+    o.backslash_escape = false
+    o
+}
+
+fn opts_empty_alt() -> glob.MatchOptions noalloc {
+    let mut o = glob.default_options()
+    o.empty_alternates = true
+    o
+}
+
+fn opts_unclosed_cls() -> glob.MatchOptions noalloc {
+    let mut o = glob.default_options()
+    o.allow_unclosed_class = true
+    o
+}
+
+fn opts_leading_dot(lit_sep: bool) -> glob.MatchOptions noalloc {
+    let mut o = glob.default_options()
+    o.literal_separator = lit_sep
+    o.require_literal_leading_dot = true
+    o
+}
+
+fn wm_opts(lit_sep: bool, case_i: bool) -> glob.MatchOptions noalloc {
+    let mut o = glob.default_options()
+    o.literal_separator = lit_sep
+    o.case_insensitive = case_i
+    o.brace_expansion = false
+    o
+}
+
+fn wm_check(
+    w_glob: bool,
+    w_iglob: bool,
+    w_path: bool,
+    w_ipath: bool,
+    text: String,
+    pat: String,
+    msg: String,
+) -> Result[(), String] {
+    let r1 = match glob.matches_with(pat, text, wm_opts(true, false)) {
+        Ok(b) => b,
+        Error(_) => false,
+    }
+    let r2 = match glob.matches_with(pat, text, wm_opts(true, true)) {
+        Ok(b) => b,
+        Error(_) => false,
+    }
+    let r3 = match glob.matches_with(pat, text, wm_opts(false, false)) {
+        Ok(b) => b,
+        Error(_) => false,
+    }
+    let r4 = match glob.matches_with(pat, text, wm_opts(false, true)) {
+        Ok(b) => b,
+        Error(_) => false,
+    }
+    if r1 != w_glob || r2 != w_iglob || r3 != w_path || r4 != w_ipath {
+        return Error(string.from(msg))
+    }
+    Ok(())
+}
+
+// ============================================================================
+// BurntSushi globset core match / non-match / recursive / range / posix / alt
+// ============================================================================
+
+@test
+pub fn globset_basic_and_recursive_suite() -> Result[(), String] {
+    let d = opts_default()
+    let ls = opts_litsep()
+
+    expect_match("", "", d, true, "empty matches empty")?
+    expect_match("", "a", d, false, "empty no match a")?
+    expect_match("a", "a", d, true, "match1")?
+    expect_match("a*b", "a_b", d, true, "match2")?
+    expect_match("a*b*c", "abc", d, true, "match3")?
+    expect_match("a*b*c", "a_b_c", d, true, "match4")?
+    expect_match("a*b*c", "a___b___c", d, true, "match5")?
+    expect_match("abc*abc*abc", "abcabcabcabcabcabcabc", d, true, "match6")?
+    expect_match("a*a*a*a*a*a*a*a*a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", d, true, "match7")?
+    expect_match("a*b[xyz]c*d", "abxcdbxcddd", d, true, "match8")?
+    expect_match("*.rs", ".rs", d, true, "match9")?
+    expect_match("☃", "☃", d, true, "match10")?
+
+    expect_match("some/**/needle.txt", "some/needle.txt", d, true, "matchrec1")?
+    expect_match("some/**/needle.txt", "some/one/needle.txt", d, true, "matchrec2")?
+    expect_match("some/**/needle.txt", "some/one/two/needle.txt", d, true, "matchrec3")?
+    expect_match("some/**/needle.txt", "some/other/needle.txt", d, true, "matchrec4")?
+    expect_match("**", "abcde", d, true, "matchrec5")?
+    expect_match("**", "", d, true, "matchrec6")?
+    expect_match("**", ".asdf", d, true, "matchrec7")?
+    expect_match("**", "/x/.asdf", d, true, "matchrec8")?
+    expect_match("some/**/**/needle.txt", "some/needle.txt", d, true, "matchrec9")?
+    expect_match("some/**/**/needle.txt", "some/one/needle.txt", d, true, "matchrec10")?
+    expect_match("some/**/**/needle.txt", "some/one/two/needle.txt", d, true, "matchrec11")?
+    expect_match("some/**/**/needle.txt", "some/other/needle.txt", d, true, "matchrec12")?
+    expect_match("**/test", "one/two/test", d, true, "matchrec13")?
+    expect_match("**/test", "one/test", d, true, "matchrec14")?
+    expect_match("**/test", "test", d, true, "matchrec15")?
+    expect_match("/**/test", "/one/two/test", d, true, "matchrec16")?
+    expect_match("/**/test", "/one/test", d, true, "matchrec17")?
+    expect_match("/**/test", "/test", d, true, "matchrec18")?
+    expect_match("**/.*", ".abc", d, true, "matchrec19")?
+    expect_match("**/.*", "abc/.abc", d, true, "matchrec20")?
+    expect_match("**/foo/bar", "foo/bar", d, true, "matchrec21")?
+    expect_match(".*/**", ".abc/abc", d, true, "matchrec22")?
+    expect_match("test/**", "test/", d, true, "matchrec23")?
+    expect_match("test/**", "test/one", d, true, "matchrec24")?
+    expect_match("test/**", "test/one/two", d, true, "matchrec25")?
+    expect_match("some/*/needle.txt", "some/one/needle.txt", d, true, "matchrec26")?
+    expect_match("a/**/**", "a/x/y", ls, true, "nested trailing doublestar")?
+    expect_match("**/**/**", "a/b/c", ls, true, "triple doublestar")?
+    expect_match("**/", "a/b/c", ls, true, "standalone doublestar slash")?
+
+    expect_match("**/*", "", ls, true, "basename_empty")?
+    expect_match("**/*", "foo/", ls, true, "basename_trailing_separator")?
+    expect_match("**/.*", "foo/..", ls, true, "basename_parent_component")?
+    expect_match("**/*.py[cod]", "src/module.pyc", ls, true, "basename_class")?
+    expect_match("**/[!/]", "foo/a", ls, true, "basename_negated_class")?
+    expect_match("**/[!a]", "/", d, true, "class_includes_separator")?
+    expect_match("**/[.-0]", "/", d, true, "class_separator_range")?
+    expect_match("**/[!a]", "/", ls, false, "class_excludes_separator")?
+    expect_match("**/[.-0]", "/", ls, false, "class_excludes_separator_range")?
+    expect_match("**/*.py[cod]", "src/module.pyi", ls, false, "basename_class_miss")?
+
+    // Negative cases from globset
+    expect_match("a*b*c", "abcd", d, false, "matchnot1")?
+    expect_match("abc*abc*abc", "abcabcabcabcabcabcabca", d, false, "matchnot2")?
+    expect_match("some/**/needle.txt", "some/other/notthis.txt", d, false, "matchnot3")?
+    expect_match("some/**/**/needle.txt", "some/other/notthis.txt", d, false, "matchnot4")?
+    expect_match("/**/test", "test", d, false, "matchnot5")?
+    expect_match("/**/test", "/one/notthis", d, false, "matchnot6")?
+    expect_match("/**/test", "/notthis", d, false, "matchnot7")?
+    expect_match("**/.*", "ab.c", d, false, "matchnot8")?
+    expect_match("**/.*", "abc/ab.c", d, false, "matchnot9")?
+    expect_match(".*/**", "a.bc", d, false, "matchnot10")?
+    expect_match(".*/**", "abc/a.bc", d, false, "matchnot11")?
+    expect_match("a[0-9]b", "a_b", d, false, "matchnot12")?
+    expect_match("a[!0-9]b", "a0b", d, false, "matchnot13")?
+    expect_match("a[!0-9]b", "a9b", d, false, "matchnot14")?
+    expect_match("[!-]", "-", d, false, "matchnot15")?
+    expect_match("*hello.txt", "hello.txt-and-then-some", d, false, "matchnot16")?
+    expect_match("*hello.txt", "goodbye.txt", d, false, "matchnot17")?
+    expect_match(
+        "*some/path/to/hello.txt",
+        "some/path/to/hello.txt-and-then-some",
+        d,
+        false,
+        "matchnot18",
+    )?
+    expect_match("*some/path/to/hello.txt", "some/other/path/to/hello.txt", d, false, "matchnot19")?
+    expect_match("a", "foo/a", d, false, "matchnot20")?
+    expect_match("./foo", "foo", d, false, "matchnot21")?
+    expect_match("**/foo", "foofoo", d, false, "matchnot22")?
+    expect_match("**/foo/bar", "foofoo/bar", d, false, "matchnot23")?
+    expect_match("/*.c", "mozilla-sha1/sha1.c", d, false, "matchnot24")?
+    expect_match("*.c", "mozilla-sha1/sha1.c", ls, false, "matchnot25")?
+    expect_match(
+        "**/m4/ltoptions.m4",
+        "csharp/src/packages/repositories.config",
+        ls,
+        false,
+        "matchnot26",
+    )?
+    expect_match("a[^0-9]b", "a0b", d, false, "matchnot27")?
+    expect_match("a[^0-9]b", "a9b", d, false, "matchnot28")?
+    expect_match("[^-]", "-", d, false, "matchnot29")?
+    expect_match("some/*/needle.txt", "some/needle.txt", d, false, "matchnot30")?
+    expect_match("some/*/needle.txt", "some/one/two/needle.txt", ls, false, "matchrec31")?
+    expect_match("some/*/needle.txt", "some/one/two/three/needle.txt", ls, false, "matchrec32")?
+    expect_match(".*/**", ".abc", d, false, "matchrec33")?
+    expect_match("foo/**", "foo", d, false, "matchrec34")?
+    Ok(())
+}
+
+@test
+pub fn globset_ranges_posix_alternates_escapes_suite() -> Result[(), String] {
+    let d = opts_default()
+    let ci = opts_casei()
+    let ls = opts_litsep()
+    let nobs = opts_nobs()
+    let ea = opts_empty_alt()
+    let uc = opts_unclosed_cls()
+
+    // Character ranges
+    expect_match("a[0-9]b", "a0b", d, true, "range1")?
+    expect_match("a[0-9]b", "a9b", d, true, "range2")?
+    expect_match("a[!0-9]b", "a_b", d, true, "range3")?
+    expect_match("[a-z123]", "1", d, true, "range4")?
+    expect_match("[1a-z23]", "1", d, true, "range5")?
+    expect_match("[123a-z]", "1", d, true, "range6")?
+    expect_match("[abc-]", "-", d, true, "range7")?
+    expect_match("[-abc]", "-", d, true, "range8")?
+    expect_match("[-a-c]", "b", d, true, "range9")?
+    expect_match("[a-c-]", "b", d, true, "range10")?
+    expect_match("[-]", "-", d, true, "range11")?
+    expect_match("a[^0-9]b", "a_b", d, true, "range12")?
+    expect_match("_[[]_[]]_[?]_[*]_!_", "_[_]_?_*_!_", d, true, "matchescape")?
+
+    // Literal separator inside classes
+    expect_match("*[/]*", "a/b", ls, false, "class_literal_separator 1")?
+    expect_match("[^a]*", "/b", ls, false, "class_literal_separator 2")?
+    expect_match("[ -~]", "/", ls, false, "class_literal_separator 3")?
+    expect_match("[ -~]", "a", ls, true, "class_literal_separator 4")?
+    expect_match("abc/def", "abc/def", ls, true, "matchslash1")?
+    expect_match("abc?def", "abc/def", ls, false, "matchslash2")?
+    expect_match("abc*def", "abc/def", ls, false, "matchslash3")?
+    expect_match("abc[/]def", "abc/def", ls, false, "matchslash4")?
+
+    // Backslash escape on/off
+    expect_match("\\[", "[", d, true, "bs1")?
+    expect_match("\\?", "?", d, true, "bs2")?
+    expect_match("\\*", "*", d, true, "bs3")?
+    expect_match("\\a", "a", d, true, "bs7")?
+    expect_match("\\[a-z]", "\\a", nobs, true, "nobs4")?
+    expect_match("\\?", "\\a", nobs, true, "nobs5")?
+    expect_match("\\*", "\\\\", nobs, true, "nobs6")?
+
+    // Case insensitive
+    expect_match("aBcDeFg", "aBcDeFg", ci, true, "ci1")?
+    expect_match("aBcDeFg", "abcdefg", ci, true, "ci2")?
+    expect_match("aBcDeFg", "ABCDEFG", ci, true, "ci3")?
+    expect_match("aBcDeFg", "AbCdEfG", ci, true, "ci4")?
+
+    // Brace alternations
+    expect_match("a,b", "a,b", d, true, "alt1")?
+    expect_match(",", ",", d, true, "alt2")?
+    expect_match("{a,b}", "a", d, true, "alt3")?
+    expect_match("{a,b}", "b", d, true, "alt4")?
+    expect_match("{**/src/**,foo}", "abc/src/bar", d, true, "alt5")?
+    expect_match("{**/src/**,foo}", "foo", d, true, "alt6")?
+    expect_match("{**/,a}b", "b", d, true, "alt_rec_prefix1")?
+    expect_match("{**/,a}b", "x/b", d, true, "alt_rec_prefix2")?
+    expect_match("{**/,a}b", "ab", d, true, "alt_rec_prefix3")?
+    expect_match("{**/,a}b", "xb", d, false, "alt_rec_prefix4")?
+    expect_match("{**,a}", "anything/at/all", d, true, "alt_rec_standalone")?
+    expect_match("{[}],foo}", "}", d, true, "alt7")?
+    expect_match("{foo}", "foo", d, true, "alt8")?
+    expect_match("{}", "", d, true, "alt9")?
+    expect_match("{,}", "", d, true, "alt10")?
+    expect_match("{*.foo,*.bar,*.wat}", "test.foo", d, true, "alt11")?
+    expect_match("{*.foo,*.bar,*.wat}", "test.bar", d, true, "alt12")?
+    expect_match("{*.foo,*.bar,*.wat}", "test.wat", d, true, "alt13")?
+    expect_match("foo{,.txt}", "foo.txt", d, true, "alt14")?
+    expect_match("foo{,.txt}", "foo", d, false, "alt15")?
+    expect_match("foo{,.txt}", "foo", ea, true, "alt16")?
+    expect_match("{a,b{c,d}}", "bc", d, true, "alt17")?
+    expect_match("{a,b{c,d}}", "bd", d, true, "alt18")?
+    expect_match("{a,b{c,d}}", "a", d, true, "alt19")?
+    expect_match("{{a,b},{c,d}}", "d", d, true, "alt nested")?
+
+    // POSIX character classes
+    expect_match("[[:space:]]", " ", d, true, "posix1")?
+    expect_match("[[:space:]]", "\t", d, true, "posix2")?
+    expect_match("[[:digit:]]", "5", d, true, "posix3")?
+    expect_match("[[:digit:]]", "0", d, true, "posix4")?
+    expect_match("[[:alpha:]]", "a", d, true, "posix5")?
+    expect_match("[[:alpha:]]", "Z", d, true, "posix6")?
+    expect_match("[[:lower:]]", "a", d, true, "posix7")?
+    expect_match("[[:upper:]]", "Z", d, true, "posix8")?
+    expect_match("[[:alnum:]]", "a", d, true, "posix9")?
+    expect_match("[[:alnum:]]", "3", d, true, "posix10")?
+    expect_match("[[:xdigit:]]", "f", d, true, "posix11")?
+    expect_match("[[:xdigit:]]", "A", d, true, "posix12")?
+    expect_match("[[:space:]]", "a", d, false, "posix_no1")?
+    expect_match("[[:digit:]]", "x", d, false, "posix_no2")?
+    expect_match("[[:lower:]]", "Z", d, false, "posix_no3")?
+    expect_match("[[:upper:]]", "a", d, false, "posix_no4")?
+    expect_match("[^[:digit:]]", "a", d, true, "posix_neg1")?
+    expect_match("[^[:digit:]]", "5", d, false, "posix_neg2")?
+    expect_match("[![:space:]]", "x", d, true, "posix_neg3")?
+    expect_match("[![:space:]]", " ", d, false, "posix_neg4")?
+    expect_match("[[:digit:]a-f]", "c", d, true, "posix_mix1")?
+    expect_match("[[:digit:]a-f]", "7", d, true, "posix_mix2")?
+    expect_match("[[:digit:]a-f]", "g", d, false, "posix_mix3")?
+    expect_match("[a[:space:]]", " ", d, true, "posix_mix4")?
+    expect_match("[a[:space:]]", "a", d, true, "posix_mix5")?
+    expect_match("foo[[:space:]]bar.txt", "foo bar.txt", d, true, "posix_file1")?
+    expect_match("foo[[:space:]]bar.txt", "foo\tbar.txt", d, true, "posix_file2")?
+    expect_match("foo[[:space:]]bar.txt", "fooXbar.txt", d, false, "posix_file3")?
+    expect_match("test[[:digit:]].txt", "test9.txt", d, true, "posix_file4")?
+    expect_match("test[[:digit:]].txt", "testa.txt", d, false, "posix_file5")?
+    expect_match("[[:digit:][:alpha:]]", "a", d, true, "posix_multi1")?
+    expect_match("[[:digit:][:alpha:]]", "5", d, true, "posix_multi2")?
+    expect_match("[[:digit:][:alpha:]]", " ", d, false, "posix_multi3")?
+    expect_match("[-[:digit:]]", "-", d, true, "posix_dash1")?
+    expect_match("[-[:digit:]]", "3", d, true, "posix_dash2")?
+    expect_match("[[:digit:]-]", "8", d, true, "posix_dash3")?
+    expect_match("[[:digit:]-]", "-", d, true, "posix_dash4")?
+
+    // Unclosed class permissive mode
+    expect_match("[", "[", uc, true, "uc1")?
+    expect_match("[abc", "[abc", uc, true, "uc2")?
+    expect_match("[]", "[]", uc, true, "uc3")?
+    expect_match("[][", "[][", uc, true, "uc4")?
+    expect_match("[!", "[!", uc, true, "uc5")?
+    expect_match("[!]", "[!]", uc, true, "uc6")?
+    expect_match("{[abc,xyz}", "[abc", uc, true, "uc7")?
+    expect_match("{[abc,xyz}", "xyz", uc, true, "uc8")?
+    expect_match("{[abc],[xyz}", "b", uc, true, "uc9")?
+    expect_match("{[abc],[xyz}", "[xyz", uc, true, "uc10")?
+
+    // Syntax errors
+    expect_err("[", d, UnclosedClass, "err_unclosed1")?
+    expect_err("[]", d, UnclosedClass, "err_unclosed2")?
+    expect_err("[!", d, UnclosedClass, "err_unclosed3")?
+    expect_err("[!]", d, UnclosedClass, "err_unclosed4")?
+    expect_err("[z-a]", d, InvalidRange('z', 'a'), "err_range1")?
+    expect_err("[z--]", d, InvalidRange('z', '-'), "err_range2")?
+    expect_err("{a,b", d, UnclosedAlternates, "err_alt1")?
+    expect_err("{a,{b,c}", d, UnclosedAlternates, "err_alt2")?
+    expect_err("a,b}", d, UnopenedAlternates, "err_alt3")?
+    expect_err("{a,b}}", d, UnopenedAlternates, "err_alt4")?
+    expect_err("foo\\", d, DanglingEscape, "err_dangling_escape")?
+    expect_err("[[:bogus:]]", d, InvalidPosixClass, "err_invalid_posix")?
+    Ok(())
+}
+
+// ============================================================================
+// Git t/t3070-wildmatch.sh full test vector port
+// ============================================================================
+
+@test
+pub fn git_wildmatch_t3070_suite() -> Result[(), String] {
+    // Basic wildmatch features
+    wm_check(true, true, true, true, "foo", "foo", "wm 1")?
+    wm_check(false, false, false, false, "foo", "bar", "wm 2")?
+    wm_check(true, true, true, true, "", "", "wm 3")?
+    wm_check(true, true, true, true, "foo", "???", "wm 4")?
+    wm_check(false, false, false, false, "foo", "??", "wm 5")?
+    wm_check(true, true, true, true, "foo", "*", "wm 6")?
+    wm_check(true, true, true, true, "foo", "f*", "wm 7")?
+    wm_check(false, false, false, false, "foo", "*f", "wm 8")?
+    wm_check(true, true, true, true, "foo", "*foo*", "wm 9")?
+    wm_check(true, true, true, true, "foobar", "*ob*a*r*", "wm 10")?
+    wm_check(true, true, true, true, "aaaaaaabababab", "*ab", "wm 11")?
+    wm_check(true, true, true, true, "foo*", "foo\\*", "wm 12")?
+    wm_check(false, false, false, false, "foobar", "foo\\*bar", "wm 13")?
+    wm_check(true, true, true, true, "f\\oo", "f\\\\oo", "wm 14")?
+    wm_check(false, false, false, false, "foo\\", "foo\\", "wm 15")?
+    wm_check(true, true, true, true, "ball", "*[al]?", "wm 16")?
+    wm_check(false, false, false, false, "ten", "[ten]", "wm 17")?
+    wm_check(true, true, true, true, "ten", "**[!te]", "wm 18")?
+    wm_check(false, false, false, false, "ten", "**[!ten]", "wm 19")?
+    wm_check(true, true, true, true, "ten", "t[a-g]n", "wm 20")?
+    wm_check(false, false, false, false, "ten", "t[!a-g]n", "wm 21")?
+    wm_check(true, true, true, true, "ton", "t[!a-g]n", "wm 22")?
+    wm_check(true, true, true, true, "ton", "t[^a-g]n", "wm 23")?
+    wm_check(true, true, true, true, "a]b", "a[]]b", "wm 24")?
+    wm_check(true, true, true, true, "a-b", "a[]-]b", "wm 25")?
+    wm_check(true, true, true, true, "a]b", "a[]-]b", "wm 26")?
+    wm_check(false, false, false, false, "aab", "a[]-]b", "wm 27")?
+    wm_check(true, true, true, true, "aab", "a[]a-]b", "wm 28")?
+    wm_check(true, true, true, true, "]", "]", "wm 29")?
+
+    // Extended slash-matching features
+    wm_check(false, false, true, true, "foo/baz/bar", "foo*bar", "wm slash 1")?
+    wm_check(false, false, true, true, "foo/baz/bar", "foo**bar", "wm slash 2")?
+    wm_check(true, true, true, true, "foobazbar", "foo**bar", "wm slash 3")?
+    wm_check(true, true, true, true, "foo/baz/bar", "foo/**/bar", "wm slash 4")?
+    wm_check(true, true, true, true, "foo/b/a/z/bar", "foo/**/bar", "wm slash 5")?
+    wm_check(true, true, true, true, "foo/b/a/z/bar", "foo/**/**/bar", "wm slash 6")?
+    wm_check(false, false, true, true, "foo/bar", "foo?bar", "wm slash 7")?
+    wm_check(false, false, true, true, "foo/bar", "foo[/]bar", "wm slash 8")?
+    wm_check(false, false, true, true, "foo/bar", "foo[^a-z]bar", "wm slash 9")?
+    wm_check(
+        false,
+        false,
+        true,
+        true,
+        "foo/bar",
+        "f[^eiu][^eiu][^eiu][^eiu][^eiu]r",
+        "wm slash 10",
+    )?
+    wm_check(true, true, true, true, "foo-bar", "f[^eiu][^eiu][^eiu][^eiu][^eiu]r", "wm slash 11")?
+    wm_check(true, true, true, true, "XXX/foo", "**/foo", "wm slash 12")?
+    wm_check(true, true, true, true, "bar/baz/foo", "**/foo", "wm slash 13")?
+    wm_check(false, false, true, true, "bar/baz/foo", "*/foo", "wm slash 14")?
+    wm_check(false, false, true, true, "foo/bar/baz", "**/bar*", "wm slash 15")?
+    wm_check(true, true, true, true, "deep/foo/bar/baz", "**/bar/*", "wm slash 16")?
+    wm_check(false, false, true, true, "deep/foo/bar/baz/", "**/bar/*", "wm slash 17")?
+    wm_check(true, true, true, true, "deep/foo/bar/baz/", "**/bar/**", "wm slash 18")?
+    wm_check(false, false, false, false, "deep/foo/bar", "**/bar/*", "wm slash 19")?
+    wm_check(true, true, true, true, "deep/foo/bar/", "**/bar/**", "wm slash 20")?
+    wm_check(false, false, true, true, "foo/bar/baz", "**/bar**", "wm slash 21")?
+    wm_check(true, true, true, true, "foo/bar/baz/x", "*/bar/**", "wm slash 22")?
+    wm_check(false, false, true, true, "deep/foo/bar/baz/x", "*/bar/**", "wm slash 23")?
+    wm_check(true, true, true, true, "deep/foo/bar/baz/x", "**/bar/*/*", "wm slash 24")?
+
+    // Various additional tests
+    wm_check(false, false, false, false, "acrt", "a[c-c]st", "wm add 1")?
+    wm_check(true, true, true, true, "acrt", "a[c-c]rt", "wm add 2")?
+    wm_check(false, false, false, false, "]", "[!]-]", "wm add 3")?
+    wm_check(true, true, true, true, "a", "[!]-]", "wm add 4")?
+    wm_check(false, false, false, false, "", "\\", "wm add 5")?
+    wm_check(false, false, false, false, "\\", "\\", "wm add 6")?
+    wm_check(false, false, false, false, "XXX/\\", "*/\\", "wm add 7")?
+    wm_check(true, true, true, true, "XXX/\\", "*/\\\\", "wm add 8")?
+    wm_check(true, true, true, true, "@foo", "@foo", "wm add 9")?
+    wm_check(false, false, false, false, "foo", "@foo", "wm add 10")?
+    wm_check(true, true, true, true, "[ab]", "\\[ab]", "wm add 11")?
+    wm_check(true, true, true, true, "[ab]", "[[]ab]", "wm add 12")?
+    wm_check(true, true, true, true, "[ab]", "[[:]ab]", "wm add 13")?
+    wm_check(false, false, false, false, "[ab]", "[[::]ab]", "wm add 14")?
+    wm_check(true, true, true, true, "[ab]", "[[:digit]ab]", "wm add 15")?
+    wm_check(true, true, true, true, "[ab]", "[\\[:]ab]", "wm add 16")?
+    wm_check(true, true, true, true, "?a?b", "\\??\\?b", "wm add 17")?
+    wm_check(true, true, true, true, "abc", "\\a\\b\\c", "wm add 18")?
+    wm_check(false, false, false, false, "foo", "", "wm add 19")?
+    wm_check(true, true, true, true, "foo/bar/baz/to", "**/t[o]", "wm add 20")?
+
+    // Character classes & POSIX classes
+    wm_check(true, true, true, true, "a1B", "[[:alpha:]][[:digit:]][[:upper:]]", "wm cls 1")?
+    wm_check(false, true, false, true, "a", "[[:digit:][:upper:][:space:]]", "wm cls 2")?
+    wm_check(true, true, true, true, "A", "[[:digit:][:upper:][:space:]]", "wm cls 3")?
+    wm_check(true, true, true, true, "1", "[[:digit:][:upper:][:space:]]", "wm cls 4")?
+    wm_check(false, false, false, false, "1", "[[:digit:][:upper:][:spaci:]]", "wm cls 5")?
+    wm_check(true, true, true, true, " ", "[[:digit:][:upper:][:space:]]", "wm cls 6")?
+    wm_check(false, false, false, false, ".", "[[:digit:][:upper:][:space:]]", "wm cls 7")?
+    wm_check(true, true, true, true, ".", "[[:digit:][:punct:][:space:]]", "wm cls 8")?
+    wm_check(true, true, true, true, "5", "[[:xdigit:]]", "wm cls 9")?
+    wm_check(true, true, true, true, "f", "[[:xdigit:]]", "wm cls 10")?
+    wm_check(true, true, true, true, "D", "[[:xdigit:]]", "wm cls 11")?
+    wm_check(
+        true,
+        true,
+        true,
+        true,
+        "_",
+        "[[:alnum:][:alpha:][:blank:][:cntrl:][:digit:][:graph:][:lower:][:print:][:punct:][:space:][:upper:][:xdigit:]]",
+        "wm cls 12",
+    )?
+    wm_check(
+        true,
+        true,
+        true,
+        true,
+        ".",
+        "[^[:alnum:][:alpha:][:blank:][:cntrl:][:digit:][:lower:][:space:][:upper:][:xdigit:]]",
+        "wm cls 13",
+    )?
+    wm_check(true, true, true, true, "5", "[a-c[:digit:]x-z]", "wm cls 14")?
+    wm_check(true, true, true, true, "b", "[a-c[:digit:]x-z]", "wm cls 15")?
+    wm_check(true, true, true, true, "y", "[a-c[:digit:]x-z]", "wm cls 16")?
+    wm_check(false, false, false, false, "q", "[a-c[:digit:]x-z]", "wm cls 17")?
+
+    // Malformed & tricky bracket patterns
+    wm_check(true, true, true, true, "]", "[\\\\-^]", "wm tricky 1")?
+    wm_check(false, false, false, false, "[", "[\\\\-^]", "wm tricky 2")?
+    wm_check(true, true, true, true, "-", "[\\-_]", "wm tricky 3")?
+    wm_check(true, true, true, true, "]", "[\\]]", "wm tricky 4")?
+    wm_check(false, false, false, false, "\\]", "[\\]]", "wm tricky 5")?
+    wm_check(false, false, false, false, "\\", "[\\]]", "wm tricky 6")?
+    wm_check(false, false, false, false, "ab", "a[]b", "wm tricky 7")?
+    wm_check(false, false, false, false, "ab[", "ab[", "wm tricky 8")?
+    wm_check(false, false, false, false, "ab", "[!", "wm tricky 9")?
+    wm_check(false, false, false, false, "ab", "[-", "wm tricky 10")?
+    wm_check(true, true, true, true, "-", "[-]", "wm tricky 11")?
+    wm_check(false, false, false, false, "-", "[a-", "wm tricky 12")?
+    wm_check(false, false, false, false, "-", "[!a-", "wm tricky 13")?
+    wm_check(true, true, true, true, "-", "[--A]", "wm tricky 14")?
+    wm_check(true, true, true, true, "5", "[--A]", "wm tricky 15")?
+    wm_check(true, true, true, true, " ", "[ --]", "wm tricky 16")?
+    wm_check(true, true, true, true, "$", "[ --]", "wm tricky 17")?
+    wm_check(true, true, true, true, "-", "[ --]", "wm tricky 18")?
+    wm_check(false, false, false, false, "0", "[ --]", "wm tricky 19")?
+    wm_check(true, true, true, true, "-", "[---]", "wm tricky 20")?
+    wm_check(true, true, true, true, "-", "[------]", "wm tricky 21")?
+    wm_check(false, false, false, false, "j", "[a-e-n]", "wm tricky 22")?
+    wm_check(true, true, true, true, "-", "[a-e-n]", "wm tricky 23")?
+    wm_check(true, true, true, true, "a", "[!------]", "wm tricky 24")?
+    wm_check(false, false, false, false, "[", "[]-a]", "wm tricky 25")?
+    wm_check(true, true, true, true, "^", "[]-a]", "wm tricky 26")?
+    wm_check(false, false, false, false, "^", "[!]-a]", "wm tricky 27")?
+    wm_check(true, true, true, true, "[", "[!]-a]", "wm tricky 28")?
+    wm_check(true, true, true, true, "^", "[a^bc]", "wm tricky 29")?
+    wm_check(true, true, true, true, "-b]", "[a-]b]", "wm tricky 30")?
+    wm_check(false, false, false, false, "\\", "[\\]", "wm tricky 31")?
+    wm_check(true, true, true, true, "\\", "[\\\\]", "wm tricky 32")?
+    wm_check(false, false, false, false, "\\", "[!\\\\]", "wm tricky 33")?
+    wm_check(true, true, true, true, "G", "[A-\\\\]", "wm tricky 34")?
+    wm_check(false, false, false, false, "aaabbb", "b*a", "wm tricky 35")?
+    wm_check(false, false, false, false, "aabcaa", "*ba*", "wm tricky 36")?
+    wm_check(true, true, true, true, ",", "[,]", "wm tricky 37")?
+    wm_check(true, true, true, true, ",", "[\\\\,]", "wm tricky 38")?
+    wm_check(true, true, true, true, "\\", "[\\\\,]", "wm tricky 39")?
+    wm_check(true, true, true, true, "-", "[,-.]", "wm tricky 40")?
+    wm_check(false, false, false, false, "+", "[,-.]", "wm tricky 41")?
+    wm_check(false, false, false, false, "-.]", "[,-.]", "wm tricky 42")?
+    wm_check(true, true, true, true, "2", "[\\1-\\3]", "wm tricky 43")?
+    wm_check(true, true, true, true, "3", "[\\1-\\3]", "wm tricky 44")?
+    wm_check(false, false, false, false, "4", "[\\1-\\3]", "wm tricky 45")?
+    wm_check(true, true, true, true, "\\", "[[-\\]]", "wm tricky 46")?
+    wm_check(true, true, true, true, "[", "[[-\\]]", "wm tricky 47")?
+    wm_check(true, true, true, true, "]", "[[-\\]]", "wm tricky 48")?
+    wm_check(false, false, false, false, "-", "[[-\\]]", "wm tricky 49")?
+
+    // Recursion & multi-star tests
+    wm_check(
+        true,
+        true,
+        true,
+        true,
+        "-adobe-courier-bold-o-normal--12-120-75-75-m-70-iso8859-1",
+        "-*-*-*-*-*-*-12-*-*-*-m-*-*-*",
+        "wm rec 1",
+    )?
+    wm_check(
+        false,
+        false,
+        false,
+        false,
+        "-adobe-courier-bold-o-normal--12-120-75-75-X-70-iso8859-1",
+        "-*-*-*-*-*-*-12-*-*-*-m-*-*-*",
+        "wm rec 2",
+    )?
+    wm_check(
+        false,
+        false,
+        false,
+        false,
+        "-adobe-courier-bold-o-normal--12-120-75-75-/-70-iso8859-1",
+        "-*-*-*-*-*-*-12-*-*-*-m-*-*-*",
+        "wm rec 3",
+    )?
+    wm_check(
+        true,
+        true,
+        true,
+        true,
+        "XXX/adobe/courier/bold/o/normal//12/120/75/75/m/70/iso8859/1",
+        "XXX/*/*/*/*/*/*/12/*/*/*/m/*/*/*",
+        "wm rec 4",
+    )?
+    wm_check(
+        false,
+        false,
+        false,
+        false,
+        "XXX/adobe/courier/bold/o/normal//12/120/75/75/X/70/iso8859/1",
+        "XXX/*/*/*/*/*/*/12/*/*/*/m/*/*/*",
+        "wm rec 5",
+    )?
+    wm_check(
+        true,
+        true,
+        true,
+        true,
+        "abcd/abcdefg/abcdefghijk/abcdefghijklmnop.txt",
+        "**/*a*b*g*n*t",
+        "wm rec 6",
+    )?
+    wm_check(
+        false,
+        false,
+        false,
+        false,
+        "abcd/abcdefg/abcdefghijk/abcdefghijklmnop.txtz",
+        "**/*a*b*g*n*t",
+        "wm rec 7",
+    )?
+    wm_check(false, false, false, false, "foo", "*/*/*", "wm rec 8")?
+    wm_check(false, false, false, false, "foo/bar", "*/*/*", "wm rec 9")?
+    wm_check(true, true, true, true, "foo/bba/arr", "*/*/*", "wm rec 10")?
+    wm_check(false, false, true, true, "foo/bb/aa/rr", "*/*/*", "wm rec 11")?
+    wm_check(true, true, true, true, "foo/bb/aa/rr", "**/**/**", "wm rec 12")?
+    wm_check(true, true, true, true, "abcXdefXghi", "*X*i", "wm rec 13")?
+    wm_check(false, false, true, true, "ab/cXd/efXg/hi", "*X*i", "wm rec 14")?
+    wm_check(true, true, true, true, "ab/cXd/efXg/hi", "*/*X*/*/*i", "wm rec 15")?
+    wm_check(true, true, true, true, "ab/cXd/efXg/hi", "**/*X*/**/*i", "wm rec 16")?
+
+    // Extra pathmatch & case-sensitivity tests
+    wm_check(false, false, false, false, "foo", "fo", "wm extra 1")?
+    wm_check(true, true, true, true, "foo/bar", "foo/bar", "wm extra 2")?
+    wm_check(true, true, true, true, "foo/bar", "foo/*", "wm extra 3")?
+    wm_check(false, false, true, true, "foo/bba/arr", "foo/*", "wm extra 4")?
+    wm_check(true, true, true, true, "foo/bba/arr", "foo/**", "wm extra 5")?
+    wm_check(false, false, true, true, "foo/bba/arr", "foo*", "wm extra 6")?
+    wm_check(false, false, true, true, "foo/bba/arr", "foo**", "wm extra 7")?
+    wm_check(false, false, true, true, "foo/bba/arr", "foo/*arr", "wm extra 8")?
+    wm_check(false, false, true, true, "foo/bba/arr", "foo/**arr", "wm extra 9")?
+    wm_check(false, false, false, false, "foo/bba/arr", "foo/*z", "wm extra 10")?
+    wm_check(false, false, false, false, "foo/bba/arr", "foo/**z", "wm extra 11")?
+    wm_check(false, false, true, true, "ab/cXd/efXg/hi", "*Xg*i", "wm extra 12")?
+
+    wm_check(false, true, false, true, "a", "[A-Z]", "wm case 1")?
+    wm_check(true, true, true, true, "A", "[A-Z]", "wm case 2")?
+    wm_check(false, true, false, true, "A", "[a-z]", "wm case 3")?
+    wm_check(true, true, true, true, "a", "[a-z]", "wm case 4")?
+    wm_check(false, true, false, true, "a", "[[:upper:]]", "wm case 5")?
+    wm_check(true, true, true, true, "A", "[[:upper:]]", "wm case 6")?
+    wm_check(false, true, false, true, "A", "[[:lower:]]", "wm case 7")?
+    wm_check(true, true, true, true, "a", "[[:lower:]]", "wm case 8")?
+    wm_check(false, true, false, true, "A", "[B-Za]", "wm case 9")?
+    wm_check(true, true, true, true, "a", "[B-Za]", "wm case 10")?
+    wm_check(false, true, false, true, "A", "[B-a]", "wm case 11")?
+    wm_check(true, true, true, true, "a", "[B-a]", "wm case 12")?
+    wm_check(false, true, false, true, "z", "[Z-y]", "wm case 13")?
+    wm_check(true, true, true, true, "Z", "[Z-y]", "wm case 14")?
+    Ok(())
+}
+
+// ============================================================================
+// ReDoS-proof (non-backtracking) & brace-bomb refusal laws
+// ============================================================================
+
+@test
+pub fn redos_immunity_and_linear_nfa_laws() -> Result[(), String] {
+    let mut a100 = string.new()
+    string.push_repeat(mut a100, "a", 100)
+    let mut a250 = string.new()
+    string.push_repeat(mut a250, "a", 250)
+    let mut a60b = string.new()
+    string.push_repeat(mut a60b, "a", 60)
+    string.push_char(mut a60b, 'b')
+
+    // Classic ReDoS input: *a*a*a*a*a*a*a*a*b against 100 'a's (and 250 'a's)
+    let g1 = match glob.compile("*a*a*a*a*a*a*a*a*b") {
+        Ok(x) => take x,
+        Error(_) => return Error(string.from("compile g1 failed")),
+    }
+    if glob.is_match(g1, a100) {
+        return Error(string.from("g1 should not match a100"))
+    }
+    if glob.is_match(g1, a250) {
+        return Error(string.from("g1 should not match a250"))
+    }
+    let mut a100b = string.from(a100)
+    string.push_char(mut a100b, 'b')
+    if !glob.is_match(g1, a100b) {
+        return Error(string.from("g1 should match a100b"))
+    }
+
+    // Exact Git t3070 exponential-behavior test vector: 16 '*a' against 60 'a' + 'b'
+    let g2 = match glob.compile_with("*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a", opts_litsep()) {
+        Ok(x) => take x,
+        Error(_) => return Error(string.from("compile g2 failed")),
+    }
+    if glob.is_match(g2, a60b) {
+        return Error(string.from("g2 should not match a60b"))
+    }
+    if !glob.is_match(g2, a100) {
+        return Error(string.from("g2 should match a100"))
+    }
+
+    // Pathological nested recursive segments against deep path
+    let mut deep_x = string.new()
+    string.push_repeat(mut deep_x, "x/", 40)
+    string.push_char(mut deep_x, 'z')
+    let g3 = match glob.compile("**/x/**/x/**/x/**/x/**/x/**/x/**/y") {
+        Ok(x) => take x,
+        Error(_) => return Error(string.from("compile g3 failed")),
+    }
+    if glob.is_match(g3, deep_x) {
+        return Error(string.from("g3 should not match deep_x"))
+    }
+
+    // Linear NFA state count under brace alternation: {a,aa}^10 = 1024 expansions,
+    // yet compiles into fewer than 100 NFA states and matches in linear time!
+    let mut brace10 = string.new()
+    string.push_repeat(mut brace10, "{a,aa}", 10)
+    string.push_char(mut brace10, 'b')
+    let g4 = match glob.compile(brace10) {
+        Ok(x) => take x,
+        Error(_) => return Error(string.from("compile brace10 failed")),
+    }
+    if glob.state_count(g4) >= 100 {
+        return Error(string.from("NFA state count should be linear in pattern size"))
+    }
+    if glob.is_match(g4, a100) {
+        return Error(string.from("brace10 should not match a100"))
+    }
+    let mut a15b = string.new()
+    string.push_repeat(mut a15b, "a", 15)
+    string.push_char(mut a15b, 'b')
+    if !glob.is_match(g4, a15b) {
+        return Error(string.from("brace10 should match 15 a's + b"))
+    }
+    Ok(())
+}
+
+@test
+pub fn brace_bomb_and_depth_limit_laws() -> Result[(), String] {
+    let d = opts_default()
+
+    // Exact 100 nesting depth allowed, 101 rejected (BurntSushi globset law)
+    let mut ok_nested = string.new()
+    string.push_repeat(mut ok_nested, "{", 100)
+    string.push_char(mut ok_nested, 'a')
+    string.push_repeat(mut ok_nested, "}", 100)
+    expect_match(ok_nested, "a", d, true, "depth 100 match a")?
+    expect_match(ok_nested, "b", d, false, "depth 100 no match b")?
+
+    let mut over_nested = string.new()
+    string.push_repeat(mut over_nested, "{", 101)
+    string.push_char(mut over_nested, 'a')
+    string.push_repeat(mut over_nested, "}", 101)
+    expect_err(over_nested, d, TooManyNestedAlternates, "depth 101 rejected")?
+
+    let mut huge_nested = string.new()
+    string.push_repeat(mut huge_nested, "{", 2000)
+    string.push_char(mut huge_nested, 'a')
+    string.push_repeat(mut huge_nested, "}", 2000)
+    expect_err(huge_nested, d, TooManyNestedAlternates, "depth 2000 rejected")?
+
+    // Combinatorial brace bomb: {a,b}^12 == 4096 (allowed), {a,b}^13 == 8192 (refused)
+    let mut bomb12 = string.new()
+    string.push_repeat(mut bomb12, "{a,b}", 12)
+    expect_match(bomb12, "abababababab", d, true, "2^12 allowed")?
+
+    let mut bomb13 = string.new()
+    string.push_repeat(mut bomb13, "{a,b}", 13)
+    expect_err(bomb13, d, BraceExpansionLimit, "2^13 refused")?
+
+    // Extreme brace bomb: {a,b}^30 == 2^30 (refused immediately without expanding)
+    let mut bomb30 = string.new()
+    string.push_repeat(mut bomb30, "{a,b}", 30)
+    expect_err(bomb30, d, BraceExpansionLimit, "2^30 refused")?
+
+    // Custom tight expansion limit
+    let mut tight = opts_default()
+    tight.max_brace_expansions = 8
+    expect_match("{a,b}{c,d}{e,f}", "bdf", tight, true, "limit 8 accepts 8")?
+    expect_err("{a,b}{c,d}{e,f}{g,h}", tight, BraceExpansionLimit, "limit 8 refuses 16")?
+    Ok(())
+}
+
+// ============================================================================
+// Leading dot & Unicode scalar laws
+// ============================================================================
+
+@test
+pub fn require_literal_leading_dot_laws() -> Result[(), String] {
+    let dot_ls = opts_leading_dot(true)
+    let dot_any = opts_leading_dot(false)
+
+    // Star / ? / class reject leading dot at start or after '/'
+    expect_match("*", ".hidden", dot_ls, false, "star rejects leading dot")?
+    expect_match(".*", ".hidden", dot_ls, true, "literal dot matches leading dot")?
+    expect_match("?hidden", ".hidden", dot_ls, false, "qmark rejects leading dot")?
+    expect_match("[.]hidden", ".hidden", dot_ls, false, "class rejects leading dot")?
+    expect_match("a*b", "a.b", dot_ls, true, "non-leading dot allowed")?
+    expect_match("foo/*", "foo/.bar", dot_ls, false, "star after slash rejects dot")?
+    expect_match("foo/.*", "foo/.bar", dot_ls, true, "literal dot after slash matches")?
+
+    // Recursive ** rejects hidden dirs/files unless matched by literal '.'
+    expect_match("**", ".hidden", dot_ls, false, "doublestar rejects .hidden")?
+    expect_match("**", "foo/.hidden", dot_ls, false, "doublestar rejects foo/.hidden")?
+    expect_match("**", ".git/config", dot_ls, false, "doublestar rejects .git/config")?
+    expect_match("**", "src/a.b/main.rs", dot_ls, true, "doublestar allows non-leading dot")?
+    expect_match("**/foo", ".hidden/foo", dot_ls, false, "prefix doublestar rejects .hidden")?
+    expect_match(
+        "**/foo",
+        "a/.hidden/foo",
+        dot_ls,
+        false,
+        "prefix doublestar rejects nested .hidden",
+    )?
+    expect_match("**/foo", "a/b/foo", dot_ls, true, "prefix doublestar matches normal")?
+    expect_match("**/.*", ".hidden", dot_ls, true, "prefix doublestar + literal dot root")?
+    expect_match("**/.*", "a/.hidden", dot_ls, true, "prefix doublestar + literal dot nested")?
+    expect_match("**/.*", ".dir/.hidden", dot_ls, false, "prefix doublestar rejects .dir/")?
+    expect_match(".git/**", ".git/config", dot_ls, true, "explicit .git/** matches config")?
+    expect_match(".git/**", ".git/.hidden", dot_ls, false, "explicit .git/** rejects .hidden")?
+    expect_match("a/**/b", "a/.x/b", dot_ls, false, "mid doublestar rejects .x")?
+    expect_match("a/**/b", "a/x/b", dot_ls, true, "mid doublestar matches x")?
+    expect_match("a/**/b", "a/b", dot_ls, true, "mid doublestar matches direct")?
+
+    // Non-literal-separator mode with leading dot protection
+    expect_match(
+        "foo*bar",
+        "foo/.bar",
+        dot_any,
+        false,
+        "star across slash still blocks leading dot",
+    )?
+    expect_match("foo*bar", "foo/x.bar", dot_any, true, "star across slash allows internal dot")?
+    Ok(())
+}
+
+@test
+pub fn unicode_escape_and_strategy_laws() -> Result[(), String] {
+    let d = opts_default()
+    let ci = opts_casei()
+    let ls = opts_litsep()
+
+    // Unicode scalars (CJK, emoji, accented, Greek)
+    expect_match("日本語/*.txt", "日本語/ファイル.txt", ls, true, "cjk glob")?
+    expect_match("🚀/?/*.rs", "🚀/🔥/main.rs", ls, true, "emoji single scalar ?")?
+    expect_match("🚀/??/*.rs", "🚀/🔥/main.rs", ls, false, "emoji is one scalar not two")?
+    expect_match("café", "CAFÉ", ci, true, "unicode case-insensitive literal")?
+    expect_match("[α-ω]", "Ω", ci, true, "unicode case-insensitive range")?
+    expect_match("[α-ω]", "Ω", d, false, "unicode case-sensitive range")?
+    expect_match("café", "CAFÉ", d, false, "unicode case-sensitive literal")?
+
+    // glob.escape round-trip
+    if glob.escape("foo") != "foo" {
+        return Error(string.from("escape plain"))
+    }
+    if glob.escape("foo*") != "foo[*]" {
+        return Error(string.from("escape star"))
+    }
+    if glob.escape("[]") != "[[][]]" {
+        return Error(string.from("escape brackets"))
+    }
+    if glob.escape("src/**/*.rs") != "src/[*][*]/[*].rs" {
+        return Error(string.from("escape path"))
+    }
+    let meta = "a*b?c[d]e{f,g}"
+    expect_match(glob.escape(meta), meta, d, true, "escape roundtrip match")?
+    expect_match(glob.escape(meta), "axbycde", d, false, "escape roundtrip no wildcard")?
+
+    // MatchStrategy extraction checks
+    let g_lit = option.unwrap(result.ok(glob.compile("foo/bar")))
+    match glob.strategy(g_lit) {
+        Literal(v) if v == "foo/bar" => (),
+        _ => return Error(string.from("expected Literal strategy")),
+    }
+    let g_base = option.unwrap(result.ok(glob.compile("**/Cargo.lock")))
+    match glob.strategy(g_base) {
+        BasenameLiteral(v) if v == "Cargo.lock" => (),
+        _ => return Error(string.from("expected BasenameLiteral strategy")),
+    }
+    let g_ext = option.unwrap(result.ok(glob.compile("**/*.rs")))
+    match glob.strategy(g_ext) {
+        Extension(v) if v == ".rs" => (),
+        _ => return Error(string.from("expected Extension strategy")),
+    }
+    let g_pre = option.unwrap(result.ok(glob.compile("foo/**")))
+    match glob.strategy(g_pre) {
+        Prefix(v) if v == "foo/" => (),
+        _ => return Error(string.from("expected Prefix strategy")),
+    }
+    let g_suf = option.unwrap(result.ok(glob.compile("**/foo/bar")))
+    match glob.strategy(g_suf) {
+        Suffix(v, true) if v == "/foo/bar" => (),
+        _ => return Error(string.from("expected Suffix component strategy")),
+    }
+    let g_req = option.unwrap(result.ok(glob.compile("src/**/*.rs")))
+    match glob.strategy(g_req) {
+        RequiredExtension(v) if v == ".rs" => (),
+        _ => return Error(string.from("expected RequiredExtension strategy")),
+    }
+    // Case-insensitive or leading-dot must fall back to General (NFA)
+    let g_ci = option.unwrap(result.ok(glob.compile_with("foo", ci)))
+    match glob.strategy(g_ci) {
+        General => (),
+        _ => return Error(string.from("expected General for case_insensitive")),
+    }
+    let g_dot = option.unwrap(result.ok(glob.compile_with("*.rs", opts_leading_dot(false))))
+    match glob.strategy(g_dot) {
+        General => (),
+        _ => return Error(string.from("expected General for require_literal_leading_dot")),
+    }
+    Ok(())
+}
