@@ -11,12 +11,12 @@ test suites were informed by and ported from:
   pre-filtering (`Literal`, `BasenameLiteral`, `Extension`, `Prefix`,
   `Suffix`, `RequiredExtension`), `GlobSet` API and tests, and `.gitignore`
   parsing/precedence rules and tests.
-* [git/git](https://github.com/git/git/blob/8c84e6802c0e23503bfe655dadcdc4a15de7373a/t/t3070-wildmatch.sh)
-  (`t/t3070-wildmatch.sh`, `gitignore(5)` behavioral specification):
-  informed the wildmatch behavioral test vectors (character classes,
-  escapes, case-insensitive ranges, POSIX classes, and non-exponential
-  ReDoS test vectors). All Hirsel implementation code in this repository
-  was written from scratch using a non-backtracking Thompson NFA engine.
+* POSIX.1-2017 XCU 2.13 (pattern matching notation) and XBD 9.3.5 (bracket
+  expressions), and the `gitignore(5)` manual: the wildmatch rows in
+  `laws/glob_laws.hirsel` are derived by hand from these documents. No test
+  vectors are taken from git. All Hirsel implementation code in this
+  repository was written from scratch using a non-backtracking Thompson NFA
+  engine.
 
 ## BurntSushi/ripgrep (MIT License / Unlicense)
 

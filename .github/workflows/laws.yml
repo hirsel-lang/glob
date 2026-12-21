@@ -24,7 +24,7 @@ jobs:
         hirsel.ai/glob@1/gitignore_laws/gitignore_precedence_indices_and_parents_suite
         hirsel.ai/glob@1/gitignore_laws/gitignore_ripgrep_ignored_suite
         hirsel.ai/glob@1/gitignore_laws/gitignore_ripgrep_not_ignored_and_edge_suite
-        hirsel.ai/glob@1/glob_laws/git_wildmatch_t3070_suite
+        hirsel.ai/glob@1/glob_laws/wildmatch_spec_suite
         hirsel.ai/glob@1/glob_laws/globset_basic_and_recursive_suite
         hirsel.ai/glob@1/glob_laws/globset_ranges_posix_alternates_escapes_suite
         hirsel.ai/glob@1/globset_laws/globset_all_strategy_buckets_suite
