@@ -131,6 +131,30 @@ fn wm_check(
     Ok(())
 }
 
+// A t3070 row checked in the two wildmatch modes only. Git's pathmatch modes treat `**` as
+// two `*`, while this package's `**` is recursive in every mode, so the pathmatch columns
+// are skipped as RecursiveDoubleStar.
+fn wm_check_wildmatch(
+    w_glob: bool,
+    w_iglob: bool,
+    text: String,
+    pat: String,
+    msg: String,
+) -> Result[(), String] {
+    let r1 = match glob.matches_with(pat, text, wm_opts(true, false)) {
+        Ok(b) => b,
+        Error(_) => false,
+    }
+    let r2 = match glob.matches_with(pat, text, wm_opts(true, true)) {
+        Ok(b) => b,
+        Error(_) => false,
+    }
+    if r1 != w_glob || r2 != w_iglob {
+        return Error(string.from(msg))
+    }
+    Ok(())
+}
+
 // ============================================================================
 // BurntSushi globset core match / non-match / recursive / range / posix / alt
 // ============================================================================
@@ -266,6 +290,19 @@ pub fn globset_ranges_posix_alternates_escapes_suite() -> Result[(), String] {
     expect_match("[a-c-]", "b", d, true, "range10")?
     expect_match("[-]", "-", d, true, "range11")?
     expect_match("a[^0-9]b", "a_b", d, true, "range12")?
+    expect_match("*hello.txt", "hello.txt", d, true, "matchpat1")?
+    expect_match("*hello.txt", "gareth_says_hello.txt", d, true, "matchpat2")?
+    expect_match("*hello.txt", "some/path/to/hello.txt", d, true, "matchpat3")?
+    expect_match("*hello.txt", "some\\path\\to\\hello.txt", d, true, "matchpat4")?
+    expect_match("*hello.txt", "/an/absolute/path/to/hello.txt", d, true, "matchpat5")?
+    expect_match("*some/path/to/hello.txt", "some/path/to/hello.txt", d, true, "matchpat6")?
+    expect_match(
+        "*some/path/to/hello.txt",
+        "a/bigger/some/path/to/hello.txt",
+        d,
+        true,
+        "matchpat7",
+    )?
     expect_match("_[[]_[]]_[?]_[*]_!_", "_[_]_?_*_!_", d, true, "matchescape")?
 
     // Literal separator inside classes
@@ -277,6 +314,9 @@ pub fn globset_ranges_posix_alternates_escapes_suite() -> Result[(), String] {
     expect_match("abc?def", "abc/def", ls, false, "matchslash2")?
     expect_match("abc*def", "abc/def", ls, false, "matchslash3")?
     expect_match("abc[/]def", "abc/def", ls, false, "matchslash4")?
+    // matchslash5 as on unix; the not(unix) row and matchbackslash8 are Windows path
+    // semantics, skipped as WindowsSeparator.
+    expect_match("abc\\def", "abc/def", ls, false, "matchslash5")?
 
     // Backslash escape on/off
     expect_match("\\[", "[", d, true, "bs1")?
@@ -423,6 +463,7 @@ pub fn git_wildmatch_t3070_suite() -> Result[(), String] {
     wm_check(false, false, false, false, "aab", "a[]-]b", "wm 27")?
     wm_check(true, true, true, true, "aab", "a[]a-]b", "wm 28")?
     wm_check(true, true, true, true, "]", "]", "wm 29")?
+    wm_check(false, false, false, false, "a[]b", "a[]b", "wm 29a")?
 
     // Extended slash-matching features
     wm_check(false, false, true, true, "foo/baz/bar", "foo*bar", "wm slash 1")?
@@ -431,6 +472,9 @@ pub fn git_wildmatch_t3070_suite() -> Result[(), String] {
     wm_check(true, true, true, true, "foo/baz/bar", "foo/**/bar", "wm slash 4")?
     wm_check(true, true, true, true, "foo/b/a/z/bar", "foo/**/bar", "wm slash 5")?
     wm_check(true, true, true, true, "foo/b/a/z/bar", "foo/**/**/bar", "wm slash 6")?
+    wm_check_wildmatch(true, true, "foo/baz/bar", "foo/**/**/bar", "wm slash 6a")?
+    wm_check_wildmatch(true, true, "foo/bar", "foo/**/bar", "wm slash 6b")?
+    wm_check_wildmatch(true, true, "foo/bar", "foo/**/**/bar", "wm slash 6c")?
     wm_check(false, false, true, true, "foo/bar", "foo?bar", "wm slash 7")?
     wm_check(false, false, true, true, "foo/bar", "foo[/]bar", "wm slash 8")?
     wm_check(false, false, true, true, "foo/bar", "foo[^a-z]bar", "wm slash 9")?
@@ -446,6 +490,7 @@ pub fn git_wildmatch_t3070_suite() -> Result[(), String] {
     wm_check(true, true, true, true, "foo-bar", "f[^eiu][^eiu][^eiu][^eiu][^eiu]r", "wm slash 11")?
     wm_check(true, true, true, true, "XXX/foo", "**/foo", "wm slash 12")?
     wm_check(true, true, true, true, "bar/baz/foo", "**/foo", "wm slash 13")?
+    wm_check_wildmatch(true, true, "foo", "**/foo", "wm slash 13a")?
     wm_check(false, false, true, true, "bar/baz/foo", "*/foo", "wm slash 14")?
     wm_check(false, false, true, true, "foo/bar/baz", "**/bar*", "wm slash 15")?
     wm_check(true, true, true, true, "deep/foo/bar/baz", "**/bar/*", "wm slash 16")?

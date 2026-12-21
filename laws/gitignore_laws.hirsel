@@ -91,6 +91,7 @@ pub fn gitignore_ripgrep_not_ignored_and_edge_suite() -> Result[(), String] {
     check_ig(root, "monthsa", "months", false, false, "ignot2")?
     check_ig(root, "/src/*.rs", "src/grep/src/main.rs", false, false, "ignot3")?
     check_ig(root, "/*.c", "mozilla-sha1/sha1.c", false, false, "ignot4")?
+    check_ig(root, "/src/*.rs", "src/grep/src/main.rs", false, false, "ignot5")?
     check_ig(root, "*.rs\n!src/main.rs", "src/main.rs", false, false, "ignot6")?
     check_ig(root, "foo/", "foo", false, false, "ignot7")?
     check_ig(root, "**/foo/**", "wat/src/afoo/bar/baz", false, false, "ignot8")?
@@ -164,6 +165,8 @@ pub fn gitignore_ripgrep_not_ignored_and_edge_suite() -> Result[(), String] {
     }
     check_ig(root, "*.html", "foo.html", false, true, "cs1")?
     check_ig(root, "*.html", "foo.HTML", false, false, "cs2")?
+    check_ig(root, "*.html", "foo.htm", false, false, "cs3")?
+    check_ig(root, "*.html", "foo.HTM", false, false, "cs4")?
 
     // Literal braces in .gitignore do not error (gitignore(5))
     check_ig(root, "{draft}\n[unclosed", "{draft}", false, true, "literal braces")?
