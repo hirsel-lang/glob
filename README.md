@@ -97,7 +97,7 @@ precedence.
 ```sh
 hirsel fmt --check .
 hirsel check .
-hirsel test . --rerun
+hirsel test . --all --rerun
 hirsel pack . --frozen -o /tmp/glob-1.0.0.hpkg
 hirsel audit . --frozen
 ```
