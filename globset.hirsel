@@ -389,13 +389,9 @@ fn cmp_u64(a: u64, b: u64) -> Order noalloc {
     }
 }
 
-/// Clears `out` and fills it with the sorted, deduplicated indices (`0 .. len`)
-/// of every pattern in `set` that matches `path`.
-pub fn matches_into(set: GlobSet, path: String, mut out: List[u64]) {
-    list.clear(mut out)
-    if set.count == 0 {
-        return
-    }
+/// Appends the indices of matching patterns that need no NFA, and returns the
+/// extension of `path`.
+fn literal_matches(set: GlobSet, path: String, mut out: List[u64]) -> View[String] in path {
     let bs = string.as_bytes(path)
     let plen = list.len(bs)
     let base = path_basename(path)
@@ -434,8 +430,19 @@ pub fn matches_into(set: GlobSet, path: String, mut out: List[u64]) {
             }
         }
     }
+    ext
+}
 
-    // 6. Required-extension pre-filtered NFAs
+/// Clears `out` and fills it with the sorted, deduplicated indices (`0 .. len`)
+/// of every pattern in `set` that matches `path`.
+pub fn matches_into(set: GlobSet, path: String, mut out: List[u64]) {
+    list.clear(mut out)
+    if set.count == 0 {
+        return
+    }
+    let ext = literal_matches(set, path, mut out)
+
+    // Required-extension pre-filtered NFAs
     if string.byte_len(ext) > 0 {
         if let Some(bucket_idx) = map.get(set.required_exts.keys, ext) {
             let n = list.len(set.required_exts.buckets[bucket_idx])
@@ -448,7 +455,7 @@ pub fn matches_into(set: GlobSet, path: String, mut out: List[u64]) {
         }
     }
 
-    // 7. General Thompson NFAs
+    // General Thompson NFAs
     for i in 0u64 .. list.len(set.general) {
         if glob.is_match(set.general[i].matcher, path) {
             list.push(mut out, set.general[i].index)
@@ -459,6 +466,43 @@ pub fn matches_into(set: GlobSet, path: String, mut out: List[u64]) {
         list.sort(mut out, cmp_u64)
         list.dedup(mut out)
     }
+}
+
+/// For each of the first `ends[k]` bytes of `path`, one more than the highest index
+/// of a matching pattern, or 0 if none matches. Each NFA reads `path` at most once,
+/// so the cost does not multiply by the number of prefixes. `ends` holds ascending
+/// scalar boundaries.
+pkg fn last_match_by_prefix(set: GlobSet, path: String, ends: List[u64]) -> List[u64] {
+    let n = list.len(ends)
+    let mut best = list.filled(n, 0u64)
+    let mut tried = list.filled(list.len(set.req_ext_globs), false)
+    let mut hits: List[u64] = list.new()
+    for k in 0u64 .. n {
+        list.clear(mut hits)
+        let ext = literal_matches(set, string.slice(path, 0, ends[k]), mut hits)
+        for h in 0u64 .. list.len(hits) {
+            if best[k] <= hits[h] {
+                best[k] = hits[h] + 1
+            }
+        }
+        if string.byte_len(ext) > 0 {
+            if let Some(bucket_idx) = map.get(set.required_exts.keys, ext) {
+                for i in 0u64 .. list.len(set.required_exts.buckets[bucket_idx]) {
+                    let slot = set.required_exts.buckets[bucket_idx][i]
+                    if !tried[slot] {
+                        tried[slot] = true
+                        let entry = view set.req_ext_globs[slot]
+                        glob.mark_prefixes(entry.matcher, path, ends, entry.index + 1, mut best)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64 .. list.len(set.general) {
+        let entry = view set.general[i]
+        glob.mark_prefixes(entry.matcher, path, ends, entry.index + 1, mut best)
+    }
+    best
 }
 
 /// Returns the sorted, deduplicated indices (`0 .. len`) of every pattern in

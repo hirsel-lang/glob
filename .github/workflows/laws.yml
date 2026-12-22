@@ -21,13 +21,20 @@ jobs:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bf44d0a19ff846c0a2dfbd813923d78e57371560
     with:
       required: |
+        hirsel.ai/glob@1/gitignore_laws/deep_path_is_read_once_per_rule
         hirsel.ai/glob@1/gitignore_laws/gitignore_precedence_indices_and_parents_suite
         hirsel.ai/glob@1/gitignore_laws/gitignore_ripgrep_ignored_suite
         hirsel.ai/glob@1/gitignore_laws/gitignore_ripgrep_not_ignored_and_edge_suite
-        hirsel.ai/glob@1/glob_laws/wildmatch_spec_suite
+        hirsel.ai/glob@1/gitignore_laws/parents_agree_with_definition
+        hirsel.ai/glob@1/glob_laws/brace_bomb_and_depth_limit_laws
         hirsel.ai/glob@1/glob_laws/globset_basic_and_recursive_suite
         hirsel.ai/glob@1/glob_laws/globset_ranges_posix_alternates_escapes_suite
+        hirsel.ai/glob@1/glob_laws/go_path_match_suite
+        hirsel.ai/glob@1/glob_laws/redos_immunity_and_linear_nfa_laws
+        hirsel.ai/glob@1/glob_laws/require_literal_leading_dot_laws
+        hirsel.ai/glob@1/glob_laws/unicode_escape_and_strategy_laws
+        hirsel.ai/glob@1/glob_laws/wildmatch_spec_suite
         hirsel.ai/glob@1/globset_laws/globset_all_strategy_buckets_suite
         hirsel.ai/glob@1/globset_laws/globset_core_and_empty_suite
         hirsel.ai/glob@1/globset_laws/globset_reuse_length_filter_and_oracle_suite
-      floors: '{".": 13}'
+      floors: '{".": 16}'

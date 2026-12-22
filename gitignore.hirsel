@@ -452,6 +452,8 @@ pub fn matched(gi: Gitignore, path: String, is_dir: bool) -> IgnoreMatch {
 /// Follows Git's directory-pruning rule: if an ancestor directory is ignored,
 /// returns that `Ignore(rule_idx)` immediately because Git does not descend
 /// into ignored directories to re-include children.
+///
+/// Reads `path` a constant number of times per wildcard rule, however deep it is.
 pub fn matched_path_or_parents(gi: Gitignore, path: String, is_dir: bool) -> IgnoreMatch {
     if list.len(gi.rules) == 0 {
         return None
@@ -461,17 +463,19 @@ pub fn matched_path_or_parents(gi: Gitignore, path: String, is_dir: bool) -> Ign
         return None
     }
     let bs = string.as_bytes(candidate)
-    let n = list.len(bs)
-    let mut i: u64 = 0
-    while i < n {
-        if bs[i] == b'/' && i > 0 {
-            let parent = string.slice(candidate, 0, i)
-            match matched_normalized(gi, parent, true) {
-                Ignore(idx) => return Ignore(idx),
-                _ => (),
+    let mut parents: List[u64] = list.new()
+    for i in 1u64 .. list.len(bs) {
+        if bs[i] == b'/' {
+            list.push(mut parents, i)
+        }
+    }
+    if list.len(parents) > 0 {
+        let last = globset.last_match_by_prefix(gi.set, candidate, parents)
+        for k in 0u64 .. list.len(last) {
+            if last[k] > 0 && !gi.rules[last[k] - 1].is_whitelist {
+                return Ignore(last[k] - 1)
             }
         }
-        i += 1
     }
     matched_normalized(gi, candidate, is_dir)
 }

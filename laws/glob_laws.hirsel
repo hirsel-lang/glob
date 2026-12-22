@@ -774,3 +774,90 @@ pub fn unicode_escape_and_strategy_laws() -> Result[(), String] {
     }
     Ok(())
 }
+
+// ============================================================================
+// Go path.Match
+// ============================================================================
+
+/// `matchTests` from Go's `src/path/match_test.go`, in its order.
+@test
+pub fn go_path_match_suite() -> Result[(), String] {
+    let mut opts = opts_litsep()
+    opts.brace_expansion = false
+    let rows: List[
+        (String, String, bool),
+    ] = [
+        ("abc", "abc", true),
+        ("*", "abc", true),
+        ("*c", "abc", true),
+        ("a*", "a", true),
+        ("a*", "abc", true),
+        ("a*", "ab/c", false),
+        ("a*/b", "abc/b", true),
+        ("a*/b", "a/c/b", false),
+        ("a*b*c*d*e*/f", "axbxcxdxe/f", true),
+        ("a*b*c*d*e*/f", "axbxcxdxexxx/f", true),
+        ("a*b*c*d*e*/f", "axbxcxdxe/xxx/f", false),
+        ("a*b*c*d*e*/f", "axbxcxdxexxx/fff", false),
+        ("a*b?c*x", "abxbbxdbxebxczzx", true),
+        ("a*b?c*x", "abxbbxdbxebxczzy", false),
+        ("ab[c]", "abc", true),
+        ("ab[b-d]", "abc", true),
+        ("ab[e-g]", "abc", false),
+        ("ab[^c]", "abc", false),
+        ("ab[^b-d]", "abc", false),
+        ("ab[^e-g]", "abc", true),
+        ("a\\*b", "a*b", true),
+        ("a\\*b", "ab", false),
+        ("a?b", "a☺b", true),
+        ("a[^a]b", "a☺b", true),
+        ("a???b", "a☺b", false),
+        ("a[^a][^a][^a]b", "a☺b", false),
+        ("[a-ζ]*", "α", true),
+        ("*[a-ζ]", "A", false),
+        ("a?b", "a/b", false),
+        ("a*b", "a/b", false),
+        ("[\\]a]", "]", true),
+        ("[\\-]", "-", true),
+        ("[x\\-]", "x", true),
+        ("[x\\-]", "-", true),
+        ("[x\\-]", "z", false),
+        ("[\\-x]", "x", true),
+        ("[\\-x]", "-", true),
+        ("[\\-x]", "a", false),
+        ("*x", "xxx", true),
+    ]
+    for (pat, path, want) in rows {
+        expect_match(pat, path, opts, want, "go \(pat) on \(path)")?
+    }
+
+    // Go refuses these with ErrBadPattern. POSIX XBD 9.3.5 makes `]` first and `-`
+    // first or last ordinary members, and leaves `[a-b-c]` undefined, where Git
+    // reads the second `-` literally.
+    let accepted: List[
+        (String, String, bool),
+    ] = [
+        ("[]a]", "]", true),
+        ("[-]", "-", true),
+        ("[x-]", "x", true),
+        ("[x-]", "-", true),
+        ("[x-]", "z", false),
+        ("[-x]", "x", true),
+        ("[-x]", "-", true),
+        ("[-x]", "a", false),
+        ("[a-b-c]", "a", true),
+        ("[a-b-c]", "-", true),
+        ("[a-b-c]", "c", true),
+    ]
+    for (pat, path, want) in accepted {
+        expect_match(pat, path, opts, want, "posix \(pat) on \(path)")?
+    }
+
+    expect_err("\\", opts, DanglingEscape, "go refuses \\")?
+    expect_err("[", opts, UnclosedClass, "go refuses [")?
+    expect_err("[^", opts, UnclosedClass, "go refuses [^")?
+    expect_err("[^bc", opts, UnclosedClass, "go refuses [^bc")?
+    expect_err("a[", opts, UnclosedClass, "go refuses a[")?
+    expect_err("a/b[", opts, UnclosedClass, "go refuses a/b[")?
+    Ok(())
+}

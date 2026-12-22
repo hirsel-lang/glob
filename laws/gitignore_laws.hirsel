@@ -274,3 +274,106 @@ pub fn gitignore_precedence_indices_and_parents_suite() -> Result[(), String] {
     }
     Ok(())
 }
+
+/// `matched_path_or_parents` is defined by `matched` on each ancestor directory from
+/// the top down: the first ignored ancestor decides, otherwise the path itself does.
+fn by_definition(gi: gitignore.Gitignore, path: String, is_dir: bool) -> gitignore.IgnoreMatch {
+    let bs = string.as_bytes(path)
+    for i in 1u64 .. list.len(bs) {
+        if bs[i] == b'/' {
+            let m = gitignore.matched(gi, string.slice(path, 0, i), true)
+            if gitignore.is_match_ignored(m) {
+                return m
+            }
+        }
+    }
+    gitignore.matched(gi, path, is_dir)
+}
+
+const RULES: Inline[
+    String,
+    16,
+] = [
+    "a",
+    "b/",
+    "/a/b",
+    "a/**",
+    "**/a/b",
+    "*.x",
+    "a/**/*.x",
+    "a*b",
+    "[!a]?",
+    "é*/",
+    "a/*/b",
+    "**/b/**",
+    "!a",
+    "!b/",
+    "!a/**/b.x",
+    "!*b",
+]
+
+const PARTS: Inline[String, 8] = ["a", "b", "ab", "é", "éb", "b.x", ".x", "aab"]
+
+@test
+pub fn parents_agree_with_definition() -> Result[(), String] {
+    let mut state = 0x9e3779b97f4a7c15u64
+    let mut deciding_parent = 0u64
+    for round in 0u64 .. 3000 {
+        let mut text = string.new()
+        state = step(state)
+        for _ in 0u64 .. 1 + state % 4 {
+            state = step(state)
+            string.push(mut text, RULES[state % 16])
+            string.push(mut text, "\n")
+        }
+        let gi = option.unwrap(result.ok(gitignore.parse(text)))
+        for _ in 0u64 .. 4 {
+            let mut path = string.new()
+            state = step(state)
+            for i in 0u64 .. 1 + state % 6 {
+                if i > 0 {
+                    string.push(mut path, "/")
+                }
+                state = step(state)
+                string.push(mut path, PARTS[state % 8])
+            }
+            for is_dir in [false, true] {
+                let want = by_definition(gi, path, is_dir)
+                if gitignore.matched_path_or_parents(gi, path, is_dir) != want {
+                    return Error("round \(round): \(path) under rules \(text)")
+                }
+                if want != gitignore.matched(gi, path, is_dir) {
+                    deciding_parent += 1
+                }
+            }
+        }
+    }
+    if deciding_parent < 1000 {
+        return Error(string.from("too few paths decided by a parent"))
+    }
+    Ok(())
+}
+
+/// Rematching each ancestor would read about 10^10 bytes here and time out.
+@test
+pub fn deep_path_is_read_once_per_rule() -> Result[(), String] {
+    let mut path = string.new()
+    string.push_repeat(mut path, "a/", 50000)
+    string.push(mut path, "f.x")
+    let gi = option
+        .unwrap(result.ok(gitignore.parse("a*b*c\n/a/**/z?\na/**/*.y\n[!a]\n/a/**/a/*.x\n")))
+    if gitignore.matched_path_or_parents(gi, path, false) != gitignore.Ignore(4) {
+        return Error(string.from("the last rule matches the file itself"))
+    }
+    string.push(mut path, "/g")
+    if gitignore.matched_path_or_parents(gi, path, false) != gitignore.Ignore(4) {
+        return Error(string.from("the last rule matches the deepest parent"))
+    }
+    Ok(())
+}
+
+fn step(state: u64) -> u64 {
+    let a = state ^ (state << 13)
+    let b = a ^ (a >> 7)
+    b ^ (b << 17)
+}

@@ -1259,46 +1259,91 @@ fn step_nfa(
     }
 }
 
+type Run {
+    active: List[u64],
+    next: List[u64],
+    seen_gen: List[u64],
+    stack: List[u64],
+    gen: u64,
+    at_component_start: bool,
+}
+
+fn start_run(g: Glob) -> Run {
+    let num_states = list.len(g.states)
+    let mut seen_gen = list.filled(num_states, 0u64)
+    let mut active: List[u64] = list.with_capacity(num_states)
+    let mut stack: List[u64] = list.with_capacity(num_states)
+    add_epsilon_closure(g.states, mut active, mut seen_gen, mut stack, 1, g.start)
+    Run(
+        active: take active,
+        next: list.with_capacity(num_states),
+        seen_gen: take seen_gen,
+        stack: take stack,
+        gen: 1,
+        at_component_start: true,
+    )
+}
+
+/// Consumes one scalar. Returns `false` once no longer path can match.
+fn advance(g: Glob, mut run: Run, c: char) -> bool {
+    let v = char.to_u32(c)
+    let wildcard_blocked = g.opts.require_literal_leading_dot && run.at_component_start && v == 46
+    run.gen += 1
+    list.clear(mut run.next)
+    step_nfa(
+        g,
+        run.active,
+        mut run.next,
+        mut run.seen_gen,
+        mut run.stack,
+        run.gen,
+        v,
+        wildcard_blocked,
+    )
+    let reached = replace(mut run.next, list.new())
+    run.next = replace(mut run.active, take reached)
+    run.at_component_start = v == 47
+    list.len(run.active) > 0
+}
+
+fn accepts(g: Glob, run: Run) -> bool noalloc {
+    run.seen_gen[g.accept] == run.gen
+}
+
 /// Tests whether `path` matches the compiled glob `g`.
 ///
 /// Guaranteed non-backtracking `O(S * N)` time where `S = state_count(g)` and
 /// `N` is the scalar length of `path`.
 pub fn is_match(g: Glob, path: String) -> bool {
-    let num_states = list.len(g.states)
-    let mut seen_gen = list.filled(num_states, 0u64)
-    let mut buf_a: List[u64] = list.with_capacity(num_states)
-    let mut buf_b: List[u64] = list.with_capacity(num_states)
-    let mut stack: List[u64] = list.with_capacity(num_states)
-
-    let mut gen: u64 = 1
-    add_epsilon_closure(g.states, mut buf_a, mut seen_gen, mut stack, gen, g.start)
-
-    let mut use_a = true
-    let mut at_component_start = true
+    let mut run = start_run(g)
     let mut at: u64 = 0
-
     while let Some((c, next_pos)) = string.next_scalar(path, at) {
-        let v = char.to_u32(c)
-        let wildcard_blocked = g.opts.require_literal_leading_dot && at_component_start && v == 46
-        gen += 1
-        if use_a {
-            list.clear(mut buf_b)
-            step_nfa(g, buf_a, mut buf_b, mut seen_gen, mut stack, gen, v, wildcard_blocked)
-            if list.len(buf_b) == 0 {
-                return false
-            }
-            use_a = false
-        } else {
-            list.clear(mut buf_a)
-            step_nfa(g, buf_b, mut buf_a, mut seen_gen, mut stack, gen, v, wildcard_blocked)
-            if list.len(buf_a) == 0 {
-                return false
-            }
-            use_a = true
+        if !advance(g, mut run, c) {
+            return false
         }
-        at_component_start = v == 47
         at = next_pos
     }
+    accepts(g, run)
+}
 
-    seen_gen[g.accept] == gen
+/// Raises `best[k]` to at least `rank` for every `k` where `g` matches the first
+/// `ends[k]` bytes of `path`, reading `path` once. `ends` holds ascending scalar
+/// boundaries.
+pkg fn mark_prefixes(g: Glob, path: String, ends: List[u64], rank: u64, mut best: List[u64]) {
+    let mut run = start_run(g)
+    let mut at: u64 = 0
+    for k in 0u64 .. list.len(ends) {
+        while at < ends[k] {
+            let Some((c, next_pos)) = string.next_scalar(path, at) else {
+                return
+            }
+            if !advance(g, mut run, c) {
+                return
+            }
+            at = next_pos
+        }
+        if best[k] < rank && accepts(g, run) {
+            best[k] = rank
+        }
+    }
 }
