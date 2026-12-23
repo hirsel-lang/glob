@@ -9,7 +9,7 @@
 fn gi_with_root(root_dir: String, content: String) -> Result[gitignore.Gitignore, String] {
     let mut opts = gitignore.default_options()
     opts.root = string.from(root_dir)
-    match gitignore.parse_with(content, take opts) {
+    match gitignore.parse_with(content, opts) {
         Ok(gi) => Ok(take gi),
         Error(_) => Error(string.from("gitignore parse failed")),
     }
@@ -157,7 +157,7 @@ pub fn gitignore_ripgrep_not_ignored_and_edge_suite() -> Result[(), String] {
     // Case-insensitive option
     let mut ci_opts = gitignore.default_options()
     ci_opts.case_insensitive = true
-    let gi_ci = option.unwrap(result.ok(gitignore.parse_with("*.html\n", take ci_opts)))
+    let gi_ci = option.unwrap(result.ok(gitignore.parse_with("*.html\n", ci_opts)))
     if !gitignore.is_ignored(gi_ci, "foo.html", false)
         || !gitignore.is_ignored(gi_ci, "foo.HTML", false)
         || gitignore.is_ignored(gi_ci, "foo.htm", false) {
@@ -266,7 +266,7 @@ pub fn gitignore_precedence_indices_and_parents_suite() -> Result[(), String] {
     // Empty builder preserves root
     let mut opts_empty = gitignore.default_options()
     opts_empty.root = string.from("/home/foobar/rust/rg")
-    let gi_empty = gitignore.build(gitignore.builder_with(take opts_empty))
+    let gi_empty = gitignore.build(gitignore.builder_with(opts_empty))
     if gitignore.root(gi_empty) != "/home/foobar/rust/rg"
         || !gitignore.is_empty(gi_empty)
         || gitignore.len(gi_empty) != 0 {
