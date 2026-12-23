@@ -191,10 +191,6 @@ pub fn matches_with(pat: String, path: String, opts: MatchOptions) -> Result[boo
     Ok(is_match(g, path))
 }
 
-// ============================================================================
-// Parser
-// ============================================================================
-
 type ParseState {
     src: String,
     pos: u64,
@@ -616,10 +612,6 @@ fn parse_all(mut p: ParseState) -> Result[(), Error] {
     Ok(())
 }
 
-// ============================================================================
-// Brace-bomb combinatorial expansion guard
-// ============================================================================
-
 fn check_expansions(
     tokens: List[Token],
     lo: u64,
@@ -671,10 +663,6 @@ fn check_expansions(
     }
     Ok(prod)
 }
-
-// ============================================================================
-// Fast-path strategy extraction (for globset pre-filtering)
-// ============================================================================
 
 fn extract_literal(tokens: List[Token]) -> Option[String] {
     let mut s = string.new()
@@ -883,10 +871,6 @@ fn compute_strategy(tokens: List[Token], opts: MatchOptions) -> MatchStrategy {
     General
 }
 
-// ============================================================================
-// Thompson NFA compiler
-// ============================================================================
-
 fn emit(mut states: List[State], st: State) -> u64 {
     let id = list.len(states)
     list.push(mut states, st)
@@ -1048,10 +1032,6 @@ pub fn compile_with(pat: String, opts: MatchOptions) -> Result[Glob, Error] {
         match_strategy: take strat,
     ))
 }
-
-// ============================================================================
-// Thompson NFA execution (strictly O(S * N), zero backtracking)
-// ============================================================================
 
 fn fold_ascii_lower(v: u32) -> u32 noalloc {
     if v >= 65 && v <= 90 {

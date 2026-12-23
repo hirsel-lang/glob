@@ -128,10 +128,6 @@ fn wm_check(
     Ok(())
 }
 
-// ============================================================================
-// BurntSushi globset core match / non-match / recursive / range / posix / alt
-// ============================================================================
-
 @test
 pub fn globset_basic_and_recursive_suite() -> Result[(), String] {
     let d = opts_default()
@@ -400,10 +396,6 @@ pub fn globset_ranges_posix_alternates_escapes_suite() -> Result[(), String] {
     Ok(())
 }
 
-// ============================================================================
-// Wildmatch rows derived from the documented semantics
-// ============================================================================
-//
 // Each row is written from the specification, not copied from any suite. Columns are
 // (literal_separator, case-insensitive) = (on, off), (on, on), (off, off), (off, on).
 // - POSIX XCU 2.13.1: `?` is one character, `*` any string, `\` quotes the next
@@ -519,10 +511,6 @@ pub fn wildmatch_spec_suite() -> Result[(), String] {
     wm_check(true, true, true, true, "x/a/b/c", "**/a/**", "spec dstar 15")?
     Ok(())
 }
-
-// ============================================================================
-// ReDoS-proof (non-backtracking) & brace-bomb refusal laws
-// ============================================================================
 
 @test
 pub fn redos_immunity_and_linear_nfa_laws() -> Result[(), String] {
@@ -644,10 +632,6 @@ pub fn brace_bomb_and_depth_limit_laws() -> Result[(), String] {
     expect_err("{a,b}{c,d}{e,f}{g,h}", tight, BraceExpansionLimit, "limit 8 refuses 16")?
     Ok(())
 }
-
-// ============================================================================
-// Leading dot & Unicode scalar laws
-// ============================================================================
 
 @test
 pub fn require_literal_leading_dot_laws() -> Result[(), String] {
@@ -774,10 +758,6 @@ pub fn unicode_escape_and_strategy_laws() -> Result[(), String] {
     }
     Ok(())
 }
-
-// ============================================================================
-// Go path.Match
-// ============================================================================
 
 /// `matchTests` from Go's `src/path/match_test.go`, in its order.
 @test
