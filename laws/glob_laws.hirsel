@@ -841,3 +841,116 @@ pub fn go_path_match_suite() -> Result[(), String] {
     expect_err("a/b[", opts, UnclosedClass, "go refuses a/b[")?
     Ok(())
 }
+
+@test
+pub fn strategies_agree_with_nfa() -> Result[(), String] {
+    let patterns: List[
+        String,
+    ] = [
+        "",
+        "a",
+        "a/b",
+        "É",
+        "**/a",
+        "**/É",
+        "*.rs",
+        "**/*.rs",
+        "a*",
+        "src/**",
+        "*a",
+        "**/a/b",
+        "**//a",
+        "**/*a",
+        "a?.rs",
+        "{a,b}*.rs",
+        "*",
+        "**",
+        "**/",
+        "?/*",
+        "[q-za-tb-d]",
+        "**/[[:alpha:]0-9é]*",
+        "[!a-z]*",
+        "ẞ",
+        "Σ*",
+        "*.香",
+    ]
+    let mut paths: List[
+        String,
+    ] = [
+        "",
+        ".",
+        "..",
+        ".rs",
+        "/",
+        "//",
+        "a",
+        "a/b",
+        "/a/b",
+        "/a",
+        "a//a",
+        "a/b/",
+        "xa/b",
+        "src",
+        "src/",
+        "src/.a",
+        "src/a/b",
+        "aa.rs",
+        "b.rs",
+        "a/.rs",
+        "É",
+        "é",
+        "a/É",
+        "ß",
+        "ς",
+        "𐐀.香",
+    ]
+    let parts: List[String] = ["a", "b", "/", "//", ".", "é", "Σ", "𐐀", ".rs", "A"]
+    let mut rng = std.rand.new(92741u64, 1)
+    for _ in 0u64 .. 256 {
+        let mut path = string.new()
+        for _ in 0u64 .. 1 + std.rand.below(mut rng, 8) {
+            string.push(mut path, parts[std.rand.below(mut rng, list.len(parts))])
+        }
+        list.push(mut paths, take path)
+    }
+    for flags in 0u64 .. 8 {
+        let mut opts = glob.default_options()
+        opts.literal_separator = (flags & 1) != 0
+        opts.case_insensitive = (flags & 2) != 0
+        opts.require_literal_leading_dot = (flags & 4) != 0
+        for pat in patterns {
+            let g = result.unwrap(glob.compile_with(pat, opts))
+            for path in paths {
+                if glob.is_match(g, path) != glob.nfa_is_match(g, path) {
+                    return Error("strategy disagrees for \(pat) on \(path) flags \(flags)")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+pub fn class_union_and_frontier_boundaries() -> Result[(), String] {
+    let g = result.unwrap(glob.compile("[q-za-tb-d0-3é]"))
+    for v in 0u32 .. 256 {
+        let c = option.unwrap(char.from_u32(v))
+        let mut path = string.new()
+        string.push_char(mut path, c)
+        let want = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '3') || c == 'é'
+        if glob.is_match(g, path) != want {
+            return Error("class union failed at \(v)")
+        }
+    }
+    let mut pat = string.new()
+    let mut path = string.new()
+    for _ in 0u64 .. 70 {
+        string.push_char(mut pat, '?')
+        string.push_char(mut path, '香')
+        let matcher = result.unwrap(glob.compile(pat))
+        if !glob.is_match(matcher, path) || glob.is_match(matcher, "\(path)/") {
+            return Error("frontier failed at \(pat)")
+        }
+    }
+    Ok(())
+}

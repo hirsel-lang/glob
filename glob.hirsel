@@ -89,7 +89,6 @@ type Token: plain + key =
 
 type State: plain + key =
     StMatch
-    | StJump(u64)
     | StSplit(u64, u64)
     | StLiteral(u32, u64)
     | StAnyChar(u64)
@@ -430,6 +429,40 @@ fn finish_range(mut ranges: List[CharRange], end_c: char) -> Result[(), Error] n
     Ok(())
 }
 
+fn compare_range(a: CharRange, b: CharRange) -> Order noalloc {
+    if a.lo < b.lo {
+        Less
+    } else if a.lo > b.lo {
+        Greater
+    } else {
+        Equal
+    }
+}
+
+fn normalize_ranges(mut ranges: List[CharRange], start: u64) {
+    let end = list.len(ranges)
+    if end <= start + 1 {
+        return
+    }
+    let mut sorted: List[CharRange] = list.with_capacity(end - start)
+    for i in start .. end {
+        list.push(mut sorted, ranges[i])
+    }
+    list.sort(mut sorted, compare_range)
+    let mut write = start
+    for r in sorted {
+        if write > start && r.lo <= ranges[write - 1].hi + 1 {
+            if r.hi > ranges[write - 1].hi {
+                ranges[write - 1].hi = r.hi
+            }
+        } else {
+            ranges[write] = r
+            write += 1
+        }
+    }
+    list.truncate(mut ranges, write)
+}
+
 fn parse_class(mut p: ParseState) -> Result[(), Error] {
     let saved_pos = p.pos
     let saved_prev = p.prev
@@ -544,6 +577,7 @@ fn parse_class(mut p: ParseState) -> Result[(), Error] {
     if in_range {
         list.push(mut p.ranges, CharRange(lo: 45, hi: 45))
     }
+    normalize_ranges(mut p.ranges, saved_ranges_len)
     let end_idx = list.len(p.ranges)
     push_tok(mut p, TokClass(saved_ranges_len, end_idx, negated))
     Ok(())
@@ -1051,25 +1085,20 @@ fn flip_ascii_case(v: u32) -> u32 noalloc {
     }
 }
 
-fn unicode_single_lower(c: char) -> Option[u32] {
-    let mut buf = string.new()
-    string.push_char_lower(mut buf, c)
-    match string.next_scalar(buf, 0) {
-        Some((low, after)) if after == string.byte_len(buf) => Some(char.to_u32(low)),
-        _ => None,
-    }
+type CaseScratch {
+    scalar: String,
+    left: String,
+    right: String,
 }
 
-fn unicode_single_upper(c: char) -> Option[u32] {
-    let mut buf = string.new()
-    string.push_char_upper(mut buf, c)
-    match string.next_scalar(buf, 0) {
-        Some((up, after)) if after == string.byte_len(buf) => Some(char.to_u32(up)),
-        _ => None,
-    }
+fn fold_scalar(mut out: String, mut scalar: String, v: u32) {
+    string.truncate(mut scalar, 0)
+    string.push_char(mut scalar, option.unwrap(char.from_u32(v)))
+    string.truncate(mut out, 0)
+    string.push_case_fold(mut out, scalar)
 }
 
-fn eq_scalar(a: u32, b: u32, case_insensitive: bool) -> bool {
+fn eq_scalar(a: u32, b: u32, case_insensitive: bool, mut buf: CaseScratch) -> bool {
     if a == b {
         return true
     }
@@ -1079,22 +1108,33 @@ fn eq_scalar(a: u32, b: u32, case_insensitive: bool) -> bool {
     if a < 128 && b < 128 {
         return fold_ascii_lower(a) == fold_ascii_lower(b)
     }
-    let ca = option.unwrap(char.from_u32(a))
-    let cb = option.unwrap(char.from_u32(b))
-    let mut sa = string.new()
-    let mut sb = string.new()
-    string.push_char(mut sa, ca)
-    string.push_char(mut sb, cb)
-    string.eq_ignore_case(sa, sb)
+    fold_scalar(mut buf.left, mut buf.scalar, a)
+    fold_scalar(mut buf.right, mut buf.scalar, b)
+    buf.left == buf.right
 }
 
 fn ranges_contain_raw(ranges: List[CharRange], lo: u64, hi: u64, v: u32) -> bool noalloc {
-    for i in lo .. hi {
-        if ranges[i].lo <= v && v <= ranges[i].hi {
+    let mut left = lo
+    let mut right = hi
+    while left < right {
+        let mid = left + (right - left) / 2
+        let r = ranges[mid]
+        if v < r.lo {
+            right = mid
+        } else if v > r.hi {
+            left = mid + 1
+        } else {
             return true
         }
     }
     false
+}
+
+fn single_scalar(buf: String) -> Option[u32] noalloc {
+    match string.next_scalar(buf, 0) {
+        Some((c, after)) if after == string.byte_len(buf) => Some(char.to_u32(c)),
+        _ => None,
+    }
 }
 
 fn class_contains(
@@ -1103,6 +1143,7 @@ fn class_contains(
     hi: u64,
     v: u32,
     case_insensitive: bool,
+    mut buf: String,
 ) -> bool {
     if ranges_contain_raw(ranges, lo, hi, v) {
         return true
@@ -1115,12 +1156,16 @@ fn class_contains(
         return flipped != v && ranges_contain_raw(ranges, lo, hi, flipped)
     }
     let c = option.unwrap(char.from_u32(v))
-    if let Some(low) = unicode_single_lower(c) {
+    string.truncate(mut buf, 0)
+    string.push_char_lower(mut buf, c)
+    if let Some(low) = single_scalar(buf) {
         if low != v && ranges_contain_raw(ranges, lo, hi, low) {
             return true
         }
     }
-    if let Some(up) = unicode_single_upper(c) {
+    string.truncate(mut buf, 0)
+    string.push_char_upper(mut buf, c)
+    if let Some(up) = single_scalar(buf) {
         if up != v && ranges_contain_raw(ranges, lo, hi, up) {
             return true
         }
@@ -1128,166 +1173,186 @@ fn class_contains(
     false
 }
 
-fn add_epsilon_closure(
-    states: List[State],
-    mut out: List[u64],
-    mut seen_gen: List[u64],
-    mut stack: List[u64],
-    gen: u64,
-    start_id: u64,
-) {
-    if seen_gen[start_id] == gen {
-        return
-    }
-    seen_gen[start_id] = gen
-    list.push(mut stack, start_id)
-    while list.len(stack) > 0 {
-        let s = option.unwrap(list.pop(mut stack))
-        match states[s] {
-            StJump(target) => {
-                if seen_gen[target] != gen {
-                    seen_gen[target] = gen
-                    list.push(mut stack, target)
-                }
-            },
-            StSplit(a, b) => {
-                if seen_gen[b] != gen {
-                    seen_gen[b] = gen
-                    list.push(mut stack, b)
-                }
-                if seen_gen[a] != gen {
-                    seen_gen[a] = gen
-                    list.push(mut stack, a)
-                }
-            },
-            _ => {
-                list.push(mut out, s)
-            },
-        }
+type Slots {
+    local: Inline[u64, 64],
+    spill: List[u64],
+}
+
+fn slots(n: u64) -> Slots {
+    Slots(
+        local: [0; 64],
+        spill: if n > 64 {
+            list.filled(n - 64, 0u64)
+        } else {
+            list.new()
+        },
+    )
+}
+
+fn get_slot(s: View[Slots], i: u64) -> u64 noalloc {
+    if i < 64 {
+        s.local[i]
+    } else {
+        s.spill[i - 64]
     }
 }
 
-fn step_nfa(
-    g: Glob,
-    active: List[u64],
-    mut next_out: List[u64],
-    mut seen_gen: List[u64],
-    mut stack: List[u64],
-    gen: u64,
-    v: u32,
-    wildcard_blocked: bool,
-) {
-    let lit_sep = g.opts.literal_separator
-    let case_i = g.opts.case_insensitive
-    let n = list.len(active)
-    for i in 0u64 .. n {
-        let s = active[i]
-        match g.states[s] {
-            StLiteral(expected, target) => {
-                if eq_scalar(v, expected, case_i) {
-                    add_epsilon_closure(
-                        g.states,
-                        mut next_out,
-                        mut seen_gen,
-                        mut stack,
-                        gen,
-                        target,
-                    )
-                }
-            },
-            StAnyChar(target) => {
-                if !wildcard_blocked {
-                    add_epsilon_closure(
-                        g.states,
-                        mut next_out,
-                        mut seen_gen,
-                        mut stack,
-                        gen,
-                        target,
-                    )
-                }
-            },
-            StAnyNonSlash(target) => {
-                if !wildcard_blocked && v != 47 {
-                    add_epsilon_closure(
-                        g.states,
-                        mut next_out,
-                        mut seen_gen,
-                        mut stack,
-                        gen,
-                        target,
-                    )
-                }
-            },
-            StClass(r_lo, r_hi, negated, target) => {
-                if !wildcard_blocked && !(lit_sep && v == 47) {
-                    let hit = class_contains(g.ranges, r_lo, r_hi, v, case_i)
-                    if hit != negated {
-                        add_epsilon_closure(
-                            g.states,
-                            mut next_out,
-                            mut seen_gen,
-                            mut stack,
-                            gen,
-                            target,
-                        )
-                    }
-                }
-            },
-            _ => (),
-        }
+fn put_slot(mut s: Slots, i: u64, v: u64) noalloc {
+    if i < 64 {
+        s.local[i] = v
+    } else {
+        s.spill[i - 64] = v
     }
 }
 
 type Run {
-    active: List[u64],
-    next: List[u64],
-    seen_gen: List[u64],
-    stack: List[u64],
+    even: Slots,
+    odd: Slots,
+    seen: Slots,
+    count: u64,
     gen: u64,
     at_component_start: bool,
+    fold: CaseScratch,
+}
+
+// The frontier grows from the left, pending split branches from the right.
+// Each state contributes at most one entry to either side in a generation.
+fn add_epsilon_closure(
+    states: List[State],
+    mut out: Slots,
+    mut seen: Slots,
+    gen: u64,
+    count: u64,
+    start: u64,
+) -> u64 noalloc {
+    let mut n = count
+    let mut top = list.len(states)
+    let mut id = start
+    loop {
+        if get_slot(view seen, id) != gen {
+            put_slot(mut seen, id, gen)
+            match states[id] {
+                StSplit(a, b) => {
+                    top -= 1
+                    put_slot(mut out, top, b)
+                    id = a
+                    continue
+                },
+                _ => {
+                    put_slot(mut out, n, id)
+                    n += 1
+                },
+            }
+        }
+        if top == list.len(states) {
+            return n
+        }
+        id = get_slot(view out, top)
+        top += 1
+    }
 }
 
 fn start_run(g: Glob) -> Run {
-    let num_states = list.len(g.states)
-    let mut seen_gen = list.filled(num_states, 0u64)
-    let mut active: List[u64] = list.with_capacity(num_states)
-    let mut stack: List[u64] = list.with_capacity(num_states)
-    add_epsilon_closure(g.states, mut active, mut seen_gen, mut stack, 1, g.start)
+    let n = list.len(g.states)
+    let mut active = slots(n)
+    let mut seen = slots(n)
+    let count = add_epsilon_closure(g.states, mut active, mut seen, 1, 0, g.start)
     Run(
-        active: take active,
-        next: list.with_capacity(num_states),
-        seen_gen: take seen_gen,
-        stack: take stack,
+        even: slots(n),
+        odd: take active,
+        seen: take seen,
+        count: count,
         gen: 1,
         at_component_start: true,
+        fold: CaseScratch(scalar: string.new(), left: string.new(), right: string.new()),
     )
 }
 
-/// Consumes one scalar. Returns `false` once no longer path can match.
+fn step_nfa(
+    g: Glob,
+    active: View[Slots],
+    count: u64,
+    mut out: Slots,
+    mut seen: Slots,
+    gen: u64,
+    v: u32,
+    blocked: bool,
+    mut fold: CaseScratch,
+) -> u64 {
+    let mut n = 0u64
+    for i in 0u64 .. count {
+        let state = g.states[get_slot(active, i)]
+        let target = match state {
+            StLiteral(expected, t) => {
+                if !eq_scalar(v, expected, g.opts.case_insensitive, mut fold) {
+                    continue
+                }
+                t
+            },
+            StAnyChar(t) if !blocked => t,
+            StAnyNonSlash(t) if !blocked && v != 47 => t,
+            StClass(lo, hi, negated, t) if !blocked && !(g.opts.literal_separator && v == 47) => {
+                if class_contains(g.ranges, lo, hi, v, g.opts.case_insensitive, mut fold.scalar)
+                    == negated {
+                    continue
+                }
+                t
+            },
+            _ => continue,
+        }
+        n = add_epsilon_closure(g.states, mut out, mut seen, gen, n, target)
+    }
+    n
+}
+
 fn advance(g: Glob, mut run: Run, c: char) -> bool {
     let v = char.to_u32(c)
-    let wildcard_blocked = g.opts.require_literal_leading_dot && run.at_component_start && v == 46
+    let blocked = g.opts.require_literal_leading_dot && run.at_component_start && v == 46
     run.gen += 1
-    list.clear(mut run.next)
-    step_nfa(
-        g,
-        run.active,
-        mut run.next,
-        mut run.seen_gen,
-        mut run.stack,
-        run.gen,
-        v,
-        wildcard_blocked,
-    )
-    let reached = replace(mut run.next, list.new())
-    run.next = replace(mut run.active, take reached)
+    run.count = if run.gen % 2 == 0 {
+        step_nfa(
+            g,
+            view run.odd,
+            run.count,
+            mut run.even,
+            mut run.seen,
+            run.gen,
+            v,
+            blocked,
+            mut run.fold,
+        )
+    } else {
+        step_nfa(
+            g,
+            view run.even,
+            run.count,
+            mut run.odd,
+            mut run.seen,
+            run.gen,
+            v,
+            blocked,
+            mut run.fold,
+        )
+    }
     run.at_component_start = v == 47
-    list.len(run.active) > 0
+    run.count > 0
 }
 
-fn accepts(g: Glob, run: Run) -> bool noalloc {
-    run.seen_gen[g.accept] == run.gen
+fn accepts(g: Glob, run: View[Run]) -> bool noalloc {
+    get_slot(view run.seen, g.accept) == run.gen
+}
+
+pkg fn suffix_matches(path: String, suffix: String, component: bool) -> bool noalloc {
+    string.ends_with(path, suffix)
+        || (component && path == string.slice(suffix, 1, string.byte_len(suffix)))
+}
+
+fn basename_matches(path: String, name: String) -> bool noalloc {
+    if !string.ends_with(path, name) {
+        return false
+    }
+    let start = string.byte_len(path) - string.byte_len(name)
+    start == 0 || string.as_bytes(path)[start - 1] == b'/'
 }
 
 /// Tests whether `path` matches the compiled glob `g`.
@@ -1295,6 +1360,18 @@ fn accepts(g: Glob, run: Run) -> bool noalloc {
 /// Guaranteed non-backtracking `O(S * N)` time where `S = state_count(g)` and
 /// `N` is the scalar length of `path`.
 pub fn is_match(g: Glob, path: String) -> bool {
+    match g.match_strategy {
+        Literal(lit) => path == lit,
+        BasenameLiteral(name) => basename_matches(path, name),
+        Extension(ext) => string.ends_with(path, ext),
+        Prefix(prefix) => string.starts_with(path, prefix),
+        Suffix(suffix, component) => suffix_matches(path, suffix, component),
+        RequiredExtension(ext) => string.ends_with(path, ext) && nfa_is_match(g, path),
+        General => nfa_is_match(g, path),
+    }
+}
+
+pkg fn nfa_is_match(g: Glob, path: String) -> bool {
     let mut run = start_run(g)
     let mut at: u64 = 0
     while let Some((c, next_pos)) = string.next_scalar(path, at) {
@@ -1303,7 +1380,7 @@ pub fn is_match(g: Glob, path: String) -> bool {
         }
         at = next_pos
     }
-    accepts(g, run)
+    accepts(g, view run)
 }
 
 /// Raises `best[k]` to at least `rank` for every `k` where `g` matches the first
@@ -1322,7 +1399,7 @@ pkg fn mark_prefixes(g: Glob, path: String, ends: List[u64], rank: u64, mut best
             }
             at = next_pos
         }
-        if best[k] < rank && accepts(g, run) {
+        if best[k] < rank && accepts(g, view run) {
             best[k] = rank
         }
     }

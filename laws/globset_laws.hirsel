@@ -244,7 +244,7 @@ pub fn globset_reuse_length_filter_and_oracle_suite() -> Result[(), String] {
         let path = probes[p]
         let mut want: List[u64] = list.new()
         for k in 0u64 .. list.len(individual) {
-            if glob.is_match(individual[k], path) {
+            if glob.nfa_is_match(individual[k], path) {
                 list.push(mut want, k)
             }
         }
@@ -253,6 +253,45 @@ pub fn globset_reuse_length_filter_and_oracle_suite() -> Result[(), String] {
         let want_any = list.len(want) > 0
         if globset.is_match(oracle_set, path) != want_any {
             return Error(string.from("differential oracle is_match mismatch"))
+        }
+    }
+    Ok(())
+}
+
+@test
+pub fn matches_all_agrees_with_indices() -> Result[(), String] {
+    let groups: List[
+        List[String],
+    ] = [
+        [],
+        ["", ""],
+        ["x", "y"],
+        ["**/a/b", "**/a/b", "*b", "**/b", "*"],
+        ["**/a/b", "a/b", "a*"],
+        ["**/a/b", "x/a/b", "x*"],
+        ["*.rs", "*.hirsel"],
+        ["**/*.rs", "a*.rs", "a?.rs", "*.rs", "**/ab.rs", "ab.rs", "ab.rs"],
+        ["a?.rs", "a?.c"],
+        ["*.rs", "*.rs"],
+        ["?", "[éa]"],
+        ["*", "**"],
+        ["**/b", "**/a"],
+    ]
+    let paths: List[
+        String,
+    ] = ["", "/", "x", "a", "b", "a/b", "x/a/b", "xa/b", "ab.rs", "a.rs", "é", "a/b/"]
+    for flags in 0u64 .. 4 {
+        let mut opts = glob.default_options()
+        opts.literal_separator = (flags & 1) != 0
+        opts.case_insensitive = (flags & 2) != 0
+        for group in groups {
+            let set = result.unwrap(globset.compile_with(group, opts))
+            for path in paths {
+                let hits = globset.matches(set, path)
+                if globset.matches_all(set, path) != (list.len(hits) == list.len(group)) {
+                    return Error("matches_all disagrees for \(path) flags \(flags)")
+                }
+            }
         }
     }
     Ok(())

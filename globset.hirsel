@@ -14,6 +14,7 @@ type PrefixEntry: shareable + send {
 
 type SuffixEntry: shareable + send {
     suffix: String,
+    component: bool,
     index: u64,
 }
 
@@ -177,18 +178,16 @@ pub fn add(mut b: Builder, take g: glob.Glob) -> u64 {
             list.push(mut b.prefixes, PrefixEntry(prefix: take pre, index: idx))
         },
         Suffix(suf, component) => {
-            if component && string.byte_len(suf) > 1 {
-                let exact = string.from(string.slice(suf, 1, string.byte_len(suf)))
-                b.literal_lengths = b.literal_lengths | len_bit(string.byte_len(exact))
-                push_bucket(mut b.literals, take exact, idx)
-            }
             {
                 let bs = string.as_bytes(suf)
                 if list.len(bs) > 0 {
                     set_byte_bit(mut b.suffix_last_bytes, bs[list.len(bs) - 1])
                 }
             }
-            list.push(mut b.suffixes, SuffixEntry(suffix: take suf, index: idx))
+            list.push(
+                mut b.suffixes,
+                SuffixEntry(suffix: take suf, component: component, index: idx),
+            )
         },
         RequiredExtension(ext) => {
             let slot = list.len(b.req_ext_globs)
@@ -350,7 +349,7 @@ pub fn is_match(set: GlobSet, path: String) -> bool {
     // 5. Literal suffixes
     if plen > 0 && list.len(set.suffixes) > 0 && has_byte_bit(set.suffix_last_bytes, bs[plen - 1]) {
         for i in 0u64 .. list.len(set.suffixes) {
-            if string.ends_with(path, set.suffixes[i].suffix) {
+            if glob.suffix_matches(path, set.suffixes[i].suffix, set.suffixes[i].component) {
                 return true
             }
         }
@@ -362,7 +361,7 @@ pub fn is_match(set: GlobSet, path: String) -> bool {
             let n = list.len(set.required_exts.buckets[bucket_idx])
             for i in 0u64 .. n {
                 let slot = set.required_exts.buckets[bucket_idx][i]
-                if glob.is_match(set.req_ext_globs[slot].matcher, path) {
+                if glob.nfa_is_match(set.req_ext_globs[slot].matcher, path) {
                     return true
                 }
             }
@@ -425,7 +424,7 @@ fn literal_matches(set: GlobSet, path: String, mut out: List[u64]) -> View[Strin
     // 5. Literal suffixes
     if plen > 0 && list.len(set.suffixes) > 0 && has_byte_bit(set.suffix_last_bytes, bs[plen - 1]) {
         for i in 0u64 .. list.len(set.suffixes) {
-            if string.ends_with(path, set.suffixes[i].suffix) {
+            if glob.suffix_matches(path, set.suffixes[i].suffix, set.suffixes[i].component) {
                 list.push(mut out, set.suffixes[i].index)
             }
         }
@@ -448,7 +447,7 @@ pub fn matches_into(set: GlobSet, path: String, mut out: List[u64]) {
             let n = list.len(set.required_exts.buckets[bucket_idx])
             for i in 0u64 .. n {
                 let slot = set.required_exts.buckets[bucket_idx][i]
-                if glob.is_match(set.req_ext_globs[slot].matcher, path) {
+                if glob.nfa_is_match(set.req_ext_globs[slot].matcher, path) {
                     list.push(mut out, set.req_ext_globs[slot].index)
                 }
             }
@@ -513,6 +512,11 @@ pub fn matches(set: GlobSet, path: String) -> List[u64] {
     take out
 }
 
+fn all_keys_match(bm: BucketMap, key: String) -> bool noalloc {
+    let n = list.len(bm.buckets)
+    n == 0 || (n == 1 && bucket_contains(bm, key))
+}
+
 /// Returns `true` if every pattern in `set` matches `path`.
 ///
 /// Vacuously returns `true` for an empty `GlobSet`.
@@ -520,6 +524,36 @@ pub fn matches_all(set: GlobSet, path: String) -> bool {
     if set.count == 0 {
         return true
     }
-    let m = matches(set, path)
-    list.len(m) == set.count
+    if !all_keys_match(set.literals, path) {
+        return false
+    }
+    let base = path_basename(path)
+    if !all_keys_match(set.basename_literals, base) {
+        return false
+    }
+    let ext = basename_ext(base)
+    if !all_keys_match(set.extensions, ext) || !all_keys_match(set.required_exts, ext) {
+        return false
+    }
+    for entry in set.prefixes {
+        if !string.starts_with(path, entry.prefix) {
+            return false
+        }
+    }
+    for entry in set.suffixes {
+        if !glob.suffix_matches(path, entry.suffix, entry.component) {
+            return false
+        }
+    }
+    for entry in set.req_ext_globs {
+        if !glob.nfa_is_match(entry.matcher, path) {
+            return false
+        }
+    }
+    for entry in set.general {
+        if !glob.nfa_is_match(entry.matcher, path) {
+            return false
+        }
+    }
+    true
 }
