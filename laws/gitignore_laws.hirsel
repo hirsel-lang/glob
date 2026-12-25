@@ -316,26 +316,22 @@ const PARTS: Inline[String, 8] = ["a", "b", "ab", "é", "éb", "b.x", ".x", "aab
 
 @test
 pub fn parents_agree_with_definition() -> Result[(), String] {
-    let mut state = 0x9e3779b97f4a7c15u64
+    let mut rng = std.rand.new(0x9e3779b97f4a7c15u64, 1)
     let mut deciding_parent = 0u64
     for round in 0u64 .. 3000 {
         let mut text = string.new()
-        state = step(state)
-        for _ in 0u64 .. 1 + state % 4 {
-            state = step(state)
-            string.push(mut text, RULES[state % 16])
+        for _ in 0u64 .. 1 + std.rand.below(mut rng, 4) {
+            string.push(mut text, RULES[std.rand.below(mut rng, 16)])
             string.push(mut text, "\n")
         }
         let gi = option.unwrap(result.ok(gitignore.parse(text)))
         for _ in 0u64 .. 4 {
             let mut path = string.new()
-            state = step(state)
-            for i in 0u64 .. 1 + state % 6 {
+            for i in 0u64 .. 1 + std.rand.below(mut rng, 6) {
                 if i > 0 {
                     string.push(mut path, "/")
                 }
-                state = step(state)
-                string.push(mut path, PARTS[state % 8])
+                string.push(mut path, PARTS[std.rand.below(mut rng, 8)])
             }
             for is_dir in [false, true] {
                 let want = by_definition(gi, path, is_dir)
@@ -370,10 +366,4 @@ pub fn deep_path_is_read_once_per_rule() -> Result[(), String] {
         return Error(string.from("the last rule matches the deepest parent"))
     }
     Ok(())
-}
-
-fn step(state: u64) -> u64 {
-    let a = state ^ (state << 13)
-    let b = a ^ (a >> 7)
-    b ^ (b << 17)
 }
